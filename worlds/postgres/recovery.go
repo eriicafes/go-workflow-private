@@ -23,18 +23,22 @@ func (w *World) recoverActiveRuns(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, run := range runs {
-		flow := worlds.QueueInput{
+	results := w.queueMany(ctx, len(runs), func(i int) (newJob, error) {
+		run := runs[i]
+		return messageJob(worlds.QueueInput{
 			QueueName: worlds.WorkflowQueuePrefix(cmp.Or(run.namespace, w.namespace)) + run.workflowName,
 			Message:   worlds.QueuePayload{WorkflowInvoke: &worlds.WorkflowInvokePayload{RunID: run.runID, RunSpecVersion: run.specVersion}},
 			Opts:      worlds.QueueOptions{DeploymentID: run.deploymentID},
+		}, w.flowsTask, "startup-recovery:"+string(run.runID))
+	})
+	for i, result := range results {
+		if result.Err == nil {
+			continue
 		}
-		if _, err := w.queue(ctx, flow, w.flowsTask, "startup-recovery:"+string(run.runID)); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			slog.Warn("workflow/postgres: re-enqueue run failed", "runId", run.runID, "error", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		slog.Warn("workflow/postgres: re-enqueue run failed", "runId", runs[i].runID, "error", result.Err)
 	}
 	return nil
 }

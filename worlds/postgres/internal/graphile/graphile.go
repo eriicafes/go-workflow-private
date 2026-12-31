@@ -9,7 +9,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +26,13 @@ const (
 	DefaultSchema = "graphile_worker"
 	// Channel is the channel notified of jobs a worker may take.
 	Channel = "jobs:insert"
+
+	// maxPipelined is the most jobs AddMany sends before it reads what became
+	// of them.
+	maxPipelined = 500
+
+	addJob = `SELECT id, payload::text FROM graphile_worker.add_job(identifier => $1, payload => $2::text::json,
+		run_at => now() + make_interval(secs => $3), max_attempts => $4, job_key => $5, job_key_mode => $6, priority => $7)`
 )
 
 // Queue is the jobs of one schema.
@@ -67,6 +77,24 @@ type NewJob struct {
 	MaxAttempts int
 }
 
+// delay returns the seconds until the job is due, or nil for one that is due
+// now, so that its time is the database's.
+func (j NewJob) delay() *float64 {
+	if j.Delay <= 0 {
+		return nil
+	}
+	return new(j.Delay.Seconds())
+}
+
+// textArgs returns the arguments of addJob in Postgres's text format.
+func (j NewJob) textArgs() [][]byte {
+	var delay []byte
+	if seconds := j.delay(); seconds != nil {
+		delay = strconv.AppendFloat(nil, *seconds, 'g', -1, 64)
+	}
+	return [][]byte{[]byte(j.Task), j.Payload, delay, []byte(strconv.Itoa(j.MaxAttempts)), []byte(j.Key), []byte(j.Mode), []byte(strconv.Itoa(j.Priority))}
+}
+
 // Querier is a pool or a transaction.
 type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -76,20 +104,108 @@ type Querier interface {
 // Add adds job and returns the ID and payload of the job that holds its key,
 // which is another's when UnsafeDedupe found one.
 func (q *Queue) Add(ctx context.Context, db Querier, job NewJob) (id int64, payload []byte, err error) {
-	// A job that is due now is given no time, so that its time is the
-	// database's.
-	var delay *float64
-	if job.Delay > 0 {
-		delay = new(job.Delay.Seconds())
-	}
 	var held string
-	err = db.QueryRow(ctx, q.q(`SELECT id, payload::text FROM graphile_worker.add_job(identifier => $1, payload => $2::text::json,
-			run_at => now() + make_interval(secs => $3), max_attempts => $4, job_key => $5, job_key_mode => $6, priority => $7)`),
-		job.Task, string(job.Payload), delay, job.MaxAttempts, job.Key, string(job.Mode), job.Priority).Scan(&id, &held)
+	err = db.QueryRow(ctx, q.q(addJob), job.Task, string(job.Payload), job.delay(), job.MaxAttempts, job.Key, string(job.Mode), job.Priority).Scan(&id, &held)
 	if err != nil {
 		return 0, nil, fmt.Errorf("graphile: add job: %w", err)
 	}
 	return id, []byte(held), nil
+}
+
+// Added is the outcome of a job AddMany was given: the payload of the job
+// that holds its key, or why it was not added.
+type Added struct {
+	Payload []byte
+	Err     error
+}
+
+// AddMany adds jobs in order, each as Add does and in its own transaction,
+// and returns the outcome of each. It makes one round trip for up to
+// maxPipelined jobs. The jobs a lost connection left unanswered are added
+// again one by one: they may have been added before, which their keys allow.
+func (q *Queue) AddMany(ctx context.Context, jobs []NewJob) []Added {
+	added := make([]Added, 0, len(jobs))
+	for batch := range slices.Chunk(jobs, maxPipelined) {
+		// One job alone goes without a pipeline, on its prepared statement.
+		var answered []Added
+		if len(batch) > 1 {
+			answered = q.pipeline(ctx, batch)
+		}
+		added = append(added, answered...)
+		for _, job := range batch[len(answered):] {
+			_, payload, err := q.Add(ctx, q.pool, job)
+			added = append(added, Added{payload, err})
+		}
+	}
+	return added
+}
+
+// pipeline sends jobs over one connection without waiting between them, and
+// returns the outcomes of the first of them, up to where the connection
+// failed. A Sync after each job ends its transaction, so an error leaves the
+// jobs after it unharmed, and no job waits for a key while it holds another's.
+func (q *Queue) pipeline(ctx context.Context, jobs []NewJob) []Added {
+	conn, err := q.pool.Acquire(ctx)
+	if err != nil {
+		return nil
+	}
+	defer conn.Release()
+	pipeline := conn.Conn().PgConn().StartPipeline(ctx)
+	defer pipeline.Close()
+	statement := q.q(addJob)
+	for _, job := range jobs {
+		pipeline.SendQueryParams(statement, job.textArgs(), nil, nil, nil)
+		pipeline.SendPipelineSync()
+	}
+	if err := pipeline.Flush(); err != nil {
+		return nil
+	}
+	added := make([]Added, 0, len(jobs))
+	for range jobs {
+		job, err := readAdded(pipeline)
+		if err != nil {
+			break
+		}
+		added = append(added, job)
+	}
+	return added
+}
+
+// readAdded reads the outcome of a pipeline's next job, or returns an error
+// when the connection failed before it was known.
+func readAdded(pipeline *pgconn.Pipeline) (Added, error) {
+	var added Added
+	results, err := pipeline.GetResults()
+	if err == nil {
+		added.Payload, err = readPayload(results)
+	}
+	if err != nil {
+		if _, refused := errors.AsType[*pgconn.PgError](err); !refused {
+			return Added{}, err
+		}
+		added.Err = fmt.Errorf("graphile: add job: %w", err)
+	}
+	// The job is stored once its Sync is answered.
+	if _, err := pipeline.GetResults(); err != nil {
+		return Added{}, err
+	}
+	return added, nil
+}
+
+// readPayload reads the payload addJob returned.
+func readPayload(results any) ([]byte, error) {
+	reader, ok := results.(*pgconn.ResultReader)
+	if !ok {
+		return nil, fmt.Errorf("graphile: add job answered %T", results)
+	}
+	result := reader.Read()
+	if result.Err != nil {
+		return nil, result.Err
+	}
+	if len(result.Rows) != 1 || len(result.Rows[0]) != 2 {
+		return nil, fmt.Errorf("graphile: add job answered %d rows", len(result.Rows))
+	}
+	return result.Rows[0][1], nil
 }
 
 // AddCron adds the job of a cron task's tick, with one attempt, unless this

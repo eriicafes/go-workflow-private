@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -191,6 +193,164 @@ func TestAddByKey(t *testing.T) {
 	if len(jobs) != 1 || strings.ReplaceAll(string(jobs[0].Payload), " ", "") != `{"n":3}` {
 		t.Fatalf("replaced = %+v", jobs)
 	}
+}
+
+// TestAddMany checks AddMany adds, replaces, deduplicates and refuses the jobs
+// that adding them one by one does.
+func TestAddMany(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	random := mathrand.New(mathrand.NewPCG(1, 2))
+	one, many := testQueue(t), testQueue(t)
+	for range 12 {
+		jobs := make([]NewJob, random.IntN(60))
+		if random.IntN(6) == 0 {
+			jobs = make([]NewJob, maxPipelined+random.IntN(maxPipelined))
+		}
+		for i := range jobs {
+			jobs[i] = NewJob{Task: "flows", Key: fmt.Sprint(random.IntN(100)), Payload: fmt.Appendf(nil, `{"n": "%d é \\n"}`, random.IntN(1000)), Mode: PreserveRunAt, Priority: random.IntN(3) - 1, MaxAttempts: 1 + random.IntN(80)}
+			if random.IntN(2) == 0 {
+				jobs[i].Mode = UnsafeDedupe
+			}
+			if random.IntN(4) == 0 {
+				jobs[i].Delay = time.Duration(1+random.IntN(9))*time.Hour + 1500*time.Millisecond
+			}
+			switch random.IntN(12) {
+			case 0:
+				jobs[i].Payload = []byte(`{"n`)
+			case 1:
+				jobs[i].Mode = "unknown"
+			}
+		}
+		added := many.AddMany(ctx, jobs)
+		if len(added) != len(jobs) {
+			t.Fatalf("%d outcomes of %d jobs", len(added), len(jobs))
+		}
+		for i, job := range jobs {
+			_, payload, err := one.Add(ctx, one.pool, job)
+			if string(added[i].Payload) != string(payload) || fmt.Sprint(added[i].Err) != fmt.Sprint(err) {
+				t.Fatalf("job %+v: added %s, %v, alone %s, %v", job, added[i].Payload, added[i].Err, payload, err)
+			}
+		}
+		// Some of the keys are held by jobs a worker runs.
+		if random.IntN(3) == 0 {
+			key := fmt.Sprint(random.IntN(100))
+			for _, queue := range []*Queue{one, many} {
+				if _, err := queue.pool.Exec(ctx, queue.q(`UPDATE graphile_worker._private_jobs SET locked_at = now(), locked_by = 'worker' WHERE key = $1`), key); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if want, got := stored(t, one), stored(t, many); !slices.Equal(got, want) {
+			t.Fatalf("stored %v, want %v", got, want)
+		}
+	}
+}
+
+// TestAddManySharingKeys checks callers that add jobs of the same keys in
+// opposite orders don't deadlock.
+func TestAddManySharingKeys(t *testing.T) {
+	t.Parallel()
+	queue := testQueue(t)
+	jobs := make([]NewJob, 100)
+	for i := range jobs {
+		jobs[i] = NewJob{Task: "flows", Key: fmt.Sprint(i), Payload: []byte(`{}`), Mode: PreserveRunAt, MaxAttempts: 25}
+	}
+	reversed := slices.Clone(jobs)
+	slices.Reverse(reversed)
+	var callers sync.WaitGroup
+	for _, jobs := range [][]NewJob{jobs, reversed, jobs, reversed} {
+		callers.Go(func() {
+			for range 5 {
+				for _, added := range queue.AddMany(context.Background(), jobs) {
+					if added.Err != nil {
+						t.Error(added.Err)
+						return
+					}
+				}
+			}
+		})
+	}
+	callers.Wait()
+	if jobs := stored(t, queue); len(jobs) != 100 {
+		t.Fatalf("stored %d jobs, want 100", len(jobs))
+	}
+}
+
+// TestAddManyInterrupted stops AddMany halfway, where it waits for a key
+// another transaction holds: after a lost connection it adds every job once,
+// and after a cancellation it reports the jobs it didn't add.
+func TestAddManyInterrupted(t *testing.T) {
+	t.Parallel()
+	for name, cancelled := range map[string]bool{"connection lost": false, "cancelled": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			queue := testQueue(t)
+			jobs := make([]NewJob, 40)
+			for i := range jobs {
+				jobs[i] = NewJob{Task: "flows", Key: fmt.Sprint(i), Payload: fmt.Appendf(nil, `{"n":%d}`, i), Mode: PreserveRunAt, MaxAttempts: 25}
+			}
+			// The task's row is there, so that only the key is waited for.
+			add(t, queue, NewJob{Key: "0"})
+			tx, err := queue.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, _, err := queue.Add(ctx, tx, jobs[20]); err != nil {
+				t.Fatal(err)
+			}
+			adding, cancel := context.WithCancel(ctx)
+			defer cancel()
+			outcomes := make(chan []Added, 1)
+			go func() { outcomes <- queue.AddMany(adding, jobs) }()
+			var waiting uint32
+			for deadline := time.Now().Add(10 * time.Second); waiting == 0; time.Sleep(5 * time.Millisecond) {
+				if err := queue.pool.QueryRow(ctx, `SELECT coalesce(max(pid), 0) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, int32(tx.Conn().PgConn().PID())).Scan(&waiting); err != nil {
+					t.Fatal(err)
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("AddMany isn't waiting for the key")
+				}
+			}
+			if cancelled {
+				cancel()
+			} else if _, err := tx.Exec(ctx, `SELECT pg_terminate_backend($1)`, waiting); err != nil {
+				t.Fatal(err)
+			} else if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			added := <-outcomes
+			if len(added) != len(jobs) {
+				t.Fatalf("%d outcomes of %d jobs", len(added), len(jobs))
+			}
+			for i, job := range added {
+				if failed := cancelled && i >= 20; failed != (job.Err != nil) || failed && !errors.Is(job.Err, context.Canceled) {
+					t.Errorf("job %d: %v", i, job.Err)
+				}
+			}
+			if want := map[bool]int{false: 40, true: 20}[cancelled]; len(stored(t, queue)) != want {
+				t.Errorf("stored %d jobs, want %d", len(stored(t, queue)), want)
+			}
+		})
+	}
+}
+
+// stored describes the jobs of queue, without the values that differ between
+// two that were given the same jobs.
+func stored(t *testing.T, queue *Queue) []string {
+	t.Helper()
+	rows, err := queue.pool.Query(context.Background(), queue.q(`SELECT concat_ws(' ', key, payload, priority, max_attempts, attempts, revision, locked_by, round(extract(epoch FROM run_at - created_at) / 60))
+		FROM graphile_worker._private_jobs ORDER BY 1`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jobs
 }
 
 func TestSettlingNeedsTheLock(t *testing.T) {

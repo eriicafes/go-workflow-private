@@ -120,6 +120,58 @@ func TestQueueDeduplicatesByIdempotencyKey(t *testing.T) {
 	}
 }
 
+// TestQueueBatchQueuesEachItem checks a batch queues its items over one
+// connection, each as Queue would: a key already held answers its message, and
+// an item that can't be queued fails alone.
+func TestQueueBatchQueuesEachItem(t *testing.T) {
+	t.Parallel()
+	world := newTestWorld(t)
+	ctx := context.Background()
+	held, err := world.Queue(ctx, flowInput(runA, worlds.QueueOptions{IdempotencyKey: "held"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := func(key string) worlds.QueueBatchItem {
+		input := flowInput(runA, worlds.QueueOptions{IdempotencyKey: key})
+		return worlds.QueueBatchItem{Message: input.Message, Opts: input.Opts}
+	}
+	before := world.pool.Stat().AcquireCount()
+	results, err := world.QueueBatch(ctx, worlds.QueueBatchInput{QueueName: worlds.WorkflowQueueName("wf"), Items: []worlds.QueueBatchItem{
+		item("a"), item(strings.Repeat("long", 200)), item("held"), {}, item("b"), item("a"), item(""),
+	}})
+	if err != nil || len(results) != 7 {
+		t.Fatalf("results = %+v, %v", results, err)
+	}
+	if acquired := world.pool.Stat().AcquireCount() - before; acquired != 1 {
+		t.Errorf("the batch acquired %d connections, want 1", acquired)
+	}
+	for i, result := range results {
+		if refused := i == 1 || i == 3; refused != (result.Err != nil) || refused != (result.MessageID == "") || result.Retryable {
+			t.Errorf("item %d = %+v", i, result)
+		}
+	}
+	if results[2].MessageID != held.MessageID || results[5].MessageID != results[0].MessageID {
+		t.Errorf("items of a held key = %+v and %+v, want messages %s and %s", results[2], results[5], held.MessageID, results[0].MessageID)
+	}
+	var queued []string
+	for _, data := range queuedFlows(t, world)[runA] {
+		queued = append(queued, data.MessageID)
+	}
+	want := []string{held.MessageID, results[0].MessageID, results[4].MessageID, results[6].MessageID}
+	slices.Sort(queued)
+	slices.Sort(want)
+	if !slices.Equal(queued, want) {
+		t.Errorf("queued messages = %v, want %v", queued, want)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	results, err = world.QueueBatch(cancelled, worlds.QueueBatchInput{QueueName: worlds.WorkflowQueueName("wf"), Items: []worlds.QueueBatchItem{item("c"), item("d")}})
+	if err != nil || len(results) != 2 || !errors.Is(results[0].Err, context.Canceled) || !errors.Is(results[1].Err, context.Canceled) || jobCount(t, world) != 4 {
+		t.Errorf("batch with a cancelled context = %+v, %v", results, err)
+	}
+}
+
 // TestQueueKeepsAMessagePastItsRetention checks a message does not expire:
 // past its Retention it is still claimed, and still holds its idempotency
 // key.
