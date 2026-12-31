@@ -368,8 +368,13 @@ func (w *World) HooksList(ctx context.Context, input worlds.HooksListInput) (wor
 
 // indexPage lists base items through an index. The indexes project only
 // keys and status, so matching keys are read back from the table with
-// consistent reads, and status is checked again on the fresh item. Pages are
-// filled across DynamoDB pages until Limit matches are found.
+// consistent reads, and status is checked again on the fresh item.
+//
+// Limit bounds the matches returned, and a Query's Limit the index rows read
+// before its filter. The first Query reads as many rows as the page needs
+// matches. Each later one reads the rows the match rate so far says it needs,
+// up to as many as were already read, so a rare filter reads the index in few
+// requests and reads at most about as many rows again as the page needs.
 func (w *World) indexPage(ctx context.Context, query indexQuery, pagination worlds.PaginationOptions, match func(map[string]ddb.AttributeValue) bool) ([]map[string]ddb.AttributeValue, string, bool, error) {
 	start, err := cursorKey(pagination.Cursor)
 	if err != nil {
@@ -402,8 +407,10 @@ func (w *World) indexPage(ctx context.Context, query indexQuery, pagination worl
 		ScanIndexForward:          awsv2.Bool(pagination.SortOrder != worlds.SortOrderDescending),
 		ExclusiveStartKey:         start,
 	}
-	if pagination.Limit > 0 {
-		input.Limit = awsv2.Int32(int32(min(pagination.Limit+1, 1000)))
+	limit := pagination.Limit
+	first := min(limit+1, 1000)
+	if limit > 0 {
+		input.Limit = awsv2.Int32(int32(first))
 	}
 	if len(query.status) > 0 {
 		placeholders := make([]string, len(query.status))
@@ -414,36 +421,53 @@ func (w *World) indexPage(ctx context.Context, query indexQuery, pagination worl
 		names["#status"] = "status"
 		input.FilterExpression = awsv2.String("#status IN (" + strings.Join(placeholders, ", ") + ")")
 	}
-	limit := pagination.Limit
+	// scanned counts the index rows read, and stale the items read that do not
+	// match.
+	var scanned, stale int
 	var result []map[string]ddb.AttributeValue
 	for {
 		page, err := w.dynamo.Query(ctx, input)
 		if err != nil {
 			return nil, "", false, err
 		}
+		scanned += int(page.ScannedCount)
 		keys := make([]map[string]ddb.AttributeValue, len(page.Items))
 		for index, item := range page.Items {
 			keys[index] = key(read(item, "pk"), read(item, "sk"))
 		}
-		fresh, err := w.items(ctx, keys...)
-		if err != nil {
-			return nil, "", false, err
-		}
-		for _, key := range keys {
-			item, ok := fresh[itemID(key)]
-			if !ok || !statusMatches(item, query.status) || (match != nil && !match(item)) {
-				continue
+		for len(keys) > 0 {
+			count := min(len(keys), maxBatchGet)
+			if limit > 0 && match == nil {
+				// Read the items still needed, or as many as no longer
+				// matched, when the index lags behind them.
+				count = min(count, max(limit+1-len(result), stale))
 			}
-			result = append(result, item)
-		}
-		if limit > 0 && len(result) > limit {
-			cursor := keyCursor(result[limit-1], "pk", "sk", pk, sk)
-			return result[:limit], cursor, true, nil
+			fresh, err := w.items(ctx, keys[:count]...)
+			if err != nil {
+				return nil, "", false, err
+			}
+			for _, key := range keys[:count] {
+				item, ok := fresh[itemID(key)]
+				if !ok || !statusMatches(item, query.status) || (match != nil && !match(item)) {
+					stale++
+					continue
+				}
+				result = append(result, item)
+			}
+			if limit > 0 && len(result) > limit {
+				cursor := keyCursor(result[limit-1], "pk", "sk", pk, sk)
+				return result[:limit], cursor, true, nil
+			}
+			keys = keys[count:]
 		}
 		if len(page.LastEvaluatedKey) == 0 {
 			return result, "", false, nil
 		}
 		input.ExclusiveStartKey = page.LastEvaluatedKey
+		if limit > 0 {
+			rows := (limit + 1 - len(result)) * scanned / max(len(result), 1)
+			input.Limit = awsv2.Int32(int32(max(first, min(rows, scanned, maxIndexRows))))
+		}
 	}
 }
 
