@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -391,6 +392,57 @@ func TestStreamTransform(t *testing.T) {
 		}
 		if result.Text != "HELLO" || delta != "HELLO" {
 			t.Fatalf("text = %q, delta = %v", result.Text, delta)
+		}
+	})
+}
+
+// Text and reasoning deltas of interleaved blocks are added to their own block,
+// and adding a delta does not copy the text before it.
+func TestStreamCollectsDeltas(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const deltas = 4000
+		ids := []string{"a", "b", "c"}
+		var want [3]strings.Builder
+		chunks := []provider.StreamChunk{
+			{Type: provider.ChunkTypeTextStart, ID: "a"},
+			{Type: provider.ChunkTypeReasoningStart, ID: "b"},
+			{Type: provider.ChunkTypeText, ID: "c"},
+		}
+		for i := range deltas {
+			block, delta := i%len(ids), strings.Repeat(strconv.Itoa(i)+" ", 1+i%50)
+			want[block].WriteString(delta)
+			chunk := provider.StreamChunk{Type: provider.ChunkTypeText, ID: ids[block], Text: delta}
+			if ids[block] == "b" {
+				chunk = provider.StreamChunk{Type: provider.ChunkTypeReasoning, ID: "b", Reasoning: delta}
+			}
+			chunks = append(chunks, chunk)
+		}
+		// A block that starts again under an ended block's ID is a new part.
+		chunks = append(chunks,
+			provider.StreamChunk{Type: provider.ChunkTypeTextEnd, ID: "a"},
+			provider.StreamChunk{Type: provider.ChunkTypeText, ID: "a", Text: "again"},
+			provider.StreamChunk{Type: provider.ChunkTypeFinish, FinishReason: types.FinishReasonStop},
+		)
+		setup(func() ([]provider.StreamChunk, error) { return chunks, nil })
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		result, _, err := chatSteps(t, []workflowai.ModelMessage{user("hi")})
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := result.Steps[0].Content
+		if len(content) != 4 || content[3].Text != "again" {
+			t.Fatalf("%d parts, want 4", len(content))
+		}
+		for i, kind := range []string{workflowai.PartText, workflowai.PartReasoning, workflowai.PartText} {
+			if content[i].Type != kind || content[i].Text != want[i].String() {
+				t.Errorf("part %d is %s of %d bytes, want %s of %d", i, content[i].Type, len(content[i].Text), kind, want[i].Len())
+			}
+		}
+		// Copying each block's text for every delta allocates over 300 MB.
+		if allocated := (after.TotalAlloc - before.TotalAlloc) >> 20; allocated > 200 {
+			t.Errorf("allocated %d MB", allocated)
 		}
 	})
 }
