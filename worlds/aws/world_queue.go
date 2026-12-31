@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
@@ -20,13 +21,24 @@ import (
 // another Queue of the same key.
 const maxKeyAttempts = 5
 
+const (
+	// sendGrace is how long a message may take to be sent once it is stored.
+	// The process sending one that isn't by then is taken to have stopped.
+	sendGrace = 5 * time.Second
+	// sendPoll is how often a repeat reads whether the message it repeats was
+	// sent.
+	sendPoll = 50 * time.Millisecond
+)
+
 // Queue sends a message to the World's SQS queue. A
 // message with an IdempotencyKey is stored once while it lives, for
 // worlds.MinDeduplicationWindow from its first send, and a repeat returns the
-// first message's ID.
+// first message's ID. When the process that queued the first message stopped
+// before it sent it, the repeat sends it.
 func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.QueueResult, error) {
 	// Store a QUEUE# record, claim the idempotency key for it, and publish its
-	// ID. When publishing fails the record and the claim are removed.
+	// ID. When publishing fails the record and the claim are removed. A record
+	// with a key is marked sent, so a repeat knows whether to send it.
 	if err := ctx.Err(); err != nil {
 		return worlds.QueueResult{}, err
 	}
@@ -96,6 +108,9 @@ func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.Queu
 		}
 		return worlds.QueueResult{}, err
 	}
+	if key != "" {
+		w.markSent(context.WithoutCancel(ctx), id)
+	}
 	return worlds.QueueResult{MessageID: id}, nil
 }
 
@@ -107,7 +122,8 @@ func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([
 
 // claimKey claims an idempotency key of runID for message id with a DEDUPE#
 // item that lasts worlds.MinDeduplicationWindow. It returns the ID of the
-// message that holds the key instead, when that message still lives. A claim
+// message that holds the key instead, when that message still lives, once it
+// is sent. A claim
 // whose window has passed, or whose message was acknowledged or never
 // published, is taken over.
 func (w *World) claimKey(ctx context.Context, runID worlds.RunID, key, id string, now time.Time) (string, error) {
@@ -138,7 +154,7 @@ func (w *World) claimKey(ctx context.Context, runID worlds.RunID, key, id string
 		if holder == id {
 			return "", nil
 		}
-		if _, lives, err := w.queueRecord(ctx, holder); err != nil {
+		if lives, err := w.ensureSent(ctx, holder); err != nil {
 			return "", err
 		} else if lives {
 			return holder, nil
@@ -156,6 +172,52 @@ func (w *World) claimKey(ctx context.Context, runID worlds.RunID, key, id string
 		}
 	}
 	return "", fmt.Errorf("workflow/aws: idempotency key %q of run %s is contended", key, runID)
+}
+
+// ensureSent waits until message id is sent, and sends it when it isn't
+// within sendGrace of being stored. Two repeats may both send it, as SQS may
+// deliver any message twice. lives is false when the message is gone:
+// acknowledged, or never sent because sending it failed.
+func (w *World) ensureSent(ctx context.Context, id string) (lives bool, err error) {
+	for {
+		record, found, err := w.queueRecord(ctx, id)
+		if err != nil || !found {
+			return false, err
+		}
+		if record.sent {
+			return true, nil
+		}
+		if time.Since(record.createdAt) < sendGrace {
+			if err := sleep(ctx, sendPoll); err != nil {
+				return false, err
+			}
+			continue
+		}
+		var delay time.Duration
+		if record.notBefore != nil {
+			delay = time.Until(*record.notBefore)
+		}
+		if err := w.resend(ctx, id, record, delay); err != nil {
+			return false, err
+		}
+		w.markSent(context.WithoutCancel(ctx), id)
+		return true, nil
+	}
+}
+
+// markSent records that message id was sent. Without the mark, a repeat sends
+// the message again.
+func (w *World) markSent(ctx context.Context, id string) {
+	_, err := w.dynamo.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 awsv2.String(w.config.TableName),
+		Key:                       queueKey(id),
+		UpdateExpression:          awsv2.String("SET sent = :true"),
+		ConditionExpression:       awsv2.String("attribute_exists(pk)"),
+		ExpressionAttributeValues: map[string]ddb.AttributeValue{":true": avbool(true)},
+	})
+	if err != nil && !conditional(err) {
+		slog.Warn("workflow/aws: mark message sent failed", "messageId", id, "error", err)
+	}
 }
 
 // releaseKey removes message id's claim on an idempotency key of runID.
@@ -178,6 +240,7 @@ func (w *World) queueRecord(ctx context.Context, id string) (queueRecord, bool, 
 		return queueRecord{}, false, err
 	}
 	record := queueRecord{queueName: read(item, "queueName"), createdAt: readTime(item, "createdAt"), notBefore: readTimePtr(item, "notBefore"), schedule: read(item, "schedule"), expire: readBool(item, "expire"), reclaim: readBool(item, "reclaim"), expiresAt: readTimePtr(item, "expiresAt")}
+	record.sent = readBool(item, "sent") || readInt(item, "deliveries") > 0
 	if err := json.Unmarshal([]byte(read(item, "message")), &record.message); err != nil {
 		return queueRecord{}, false, fmt.Errorf("workflow/aws: decode queue record %s: %w", id, err)
 	}
@@ -257,6 +320,9 @@ type queueRecord struct {
 	// expiresAt is when the message stops living, from its Retention. Nil
 	// keeps it until it is acknowledged.
 	expiresAt *time.Time
+	// sent reports that the message was sent, which its mark or a delivery
+	// says. Only a message with an idempotency key has a mark.
+	sent bool
 }
 
 // queueItem returns the QUEUE# record of message id, created at now, holding

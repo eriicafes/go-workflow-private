@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/scheduler"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/eriicafes/go-workflow/worlds"
 )
 
@@ -144,6 +148,80 @@ func TestQueueDeduplicatesByIdempotencyKey(t *testing.T) {
 	}
 }
 
+// TestQueueSendsAMessageItsProcessDidNot checks a repeat of a message whose
+// process stopped after claiming the key sends that message, once, when it is
+// due.
+func TestQueueSendsAMessageItsProcessDidNot(t *testing.T) {
+	for _, delay := range []time.Duration{0, 10 * time.Minute, time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				dynamo, queue, schedules := newFakeDynamo(), &fakeSQS{}, newFakeScheduler()
+				input := testInput("wf", worlds.WorkflowInvokePayload{RunID: "wrun_a"}, worlds.QueueOptions{IdempotencyKey: "key", Delay: delay})
+				// The process stops at its send.
+				stopping, stop := context.WithCancel(ctx)
+				stopped := testWorld(t, dynamo, stoppedSender{}, schedules)
+				stopped.scheduler = stoppedSender{}
+				go func() { _, _ = stopped.Queue(stopping, input) }()
+				synctest.Wait()
+				defer stop()
+				time.Sleep(time.Minute)
+
+				world := testWorld(t, dynamo, queue, schedules)
+				first, err := world.Queue(ctx, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if again, err := world.Queue(ctx, input); err != nil || again != first {
+					t.Fatalf("repeat = %+v, %v, want %+v", again, err, first)
+				}
+				if sent := len(queue.sent()) + schedules.count(); sent != 1 {
+					t.Fatalf("sends = %d, want 1", sent)
+				}
+				if delay == 10*time.Minute {
+					if got := queue.sent()[0].DelaySeconds; got != 9*60 {
+						t.Fatalf("delay = %ds, want the 9m left", got)
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestQueueRepeatWaitsForTheFirstSend checks a repeat queued while the first
+// message is being sent sends nothing itself, and takes the key over when
+// that send fails.
+func TestQueueRepeatWaitsForTheFirstSend(t *testing.T) {
+	for name, sendErr := range map[string]error{"sent": nil, "failed": errors.New("throttled")} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				dynamo, queue := newFakeDynamo(), &fakeSQS{}
+				input := testInput("wf", worlds.WorkflowInvokePayload{RunID: "wrun_a"}, worlds.QueueOptions{IdempotencyKey: "key"})
+				var first worlds.QueueResult
+				var firstErr error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					first, firstErr = testWorld(t, dynamo, &slowSQS{fakeSQS: queue, err: sendErr}, nil).Queue(ctx, input)
+				}()
+				synctest.Wait()
+				repeat, err := testWorld(t, dynamo, queue, nil).Queue(ctx, input)
+				<-done
+				if err != nil || !errors.Is(firstErr, sendErr) {
+					t.Fatalf("errors = %v and %v", firstErr, err)
+				}
+				if sendErr == nil && repeat != first {
+					t.Fatalf("repeat = %+v, want %+v", repeat, first)
+				}
+				if sent := queue.sent(); len(sent) != 1 || !strings.Contains(awsv2.ToString(sent[0].MessageBody), string(repeat.MessageID)) {
+					t.Fatalf("sends = %d, want %s sent once", len(sent), repeat.MessageID)
+				}
+			})
+		})
+	}
+}
+
 func TestQueueReleasesTheKeyWhenPublishingFails(t *testing.T) {
 	ctx := context.Background()
 	dynamo, queue := newFakeDynamo(), &fakeSQS{err: errors.New("sqs down")}
@@ -274,4 +352,33 @@ type recordingExecutor struct {
 func (e *recordingExecutor) Execute(_ context.Context, _ worlds.Runtime, _ worlds.QueuePayload, meta worlds.QueueMeta) (worlds.QueueHandlerResult, error) {
 	e.metas = append(e.metas, meta)
 	return worlds.QueueHandlerResult{}, nil
+}
+
+// stoppedSender is the queue and scheduler of a process that stopped at its
+// send, which never ends while the process's context lasts.
+type stoppedSender struct{ sqsAPI }
+
+func (stoppedSender) SendMessage(ctx context.Context, _ *sqs.SendMessageInput, _ ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stoppedSender) CreateSchedule(ctx context.Context, _ *scheduler.CreateScheduleInput, _ ...func(*scheduler.Options)) (*scheduler.CreateScheduleOutput, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// slowSQS is a queue whose sends take a second, and fail with err when it is
+// set.
+type slowSQS struct {
+	*fakeSQS
+	err error
+}
+
+func (q *slowSQS) SendMessage(ctx context.Context, input *sqs.SendMessageInput, options ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
+	time.Sleep(time.Second)
+	if q.err != nil {
+		return nil, q.err
+	}
+	return q.fakeSQS.SendMessage(ctx, input, options...)
 }
