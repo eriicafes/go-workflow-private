@@ -118,11 +118,11 @@ func UnmarshalContext(ctx context.Context, data []byte, value any) error {
 	if target.Kind() != reflect.Pointer || target.IsNil() {
 		return fmt.Errorf("workflow: decode payload into non-pointer %T", value)
 	}
-	node, err := parse(data)
+	node, shares, err := parse(data)
 	if err != nil {
 		return err
 	}
-	return newDecoder(ctx).decodeNode(node, target.Elem())
+	return newDecoder(ctx, shares).decodeNode(node, target.Elem())
 }
 
 // NodeJSON returns a node as JSON text, for types decoded from JSON. Numbers
@@ -130,7 +130,7 @@ func UnmarshalContext(ctx context.Context, data []byte, value any) error {
 // reads back as it was, including integers beyond float64's precision.
 func NodeJSON(node any) ([]byte, error) {
 	var buffer bytes.Buffer
-	if err := newDecoder(nil).writeNodeJSON(&buffer, node); err != nil {
+	if err := newDecoder(nil, false).writeNodeJSON(&buffer, node); err != nil {
 		return nil, err
 	}
 	return buffer.Bytes(), nil

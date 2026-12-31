@@ -173,6 +173,14 @@ func TestUnmarshalSharesValuesInAny(t *testing.T) {
 	if pointer(maps[0]) != pointer(maps[1]) {
 		t.Error("a shared Map decodes as separate typed maps")
 	}
+	// Values of a shared object decoded into two structs are shared too.
+	var structs []struct{ V any }
+	if err := Unmarshal([]byte(`[[1,1],{"V":2},{"n":3},4]`), &structs); err != nil {
+		t.Fatal(err)
+	}
+	if pointer(structs[0].V) != pointer(structs[1].V) {
+		t.Error("a value of a shared object decodes as separate maps")
+	}
 	// The value of a Map is separate from an array of the same entries.
 	var mixed []any
 	if err := Unmarshal([]byte(`[[1,2],["Map",2],[3],[4,4],1]`), &mixed); err != nil {

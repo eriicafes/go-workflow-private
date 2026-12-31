@@ -26,7 +26,8 @@ type decoder struct {
 	ctx        context.Context
 	identities *Identities
 	decoded    map[decodedKey]reflect.Value
-	// anys holds the values nodeAny returned, by their nodes' identities.
+	// anys holds the values nodeAny returned, by their nodes' identities. It is
+	// nil when no node recurs in the payload.
 	anys map[any]any
 }
 
@@ -36,8 +37,13 @@ type decodedKey struct {
 	t    reflect.Type
 }
 
-func newDecoder(ctx context.Context) *decoder {
-	return &decoder{ctx: ctx, identities: identitiesOf(ctx), decoded: map[decodedKey]reflect.Value{}, anys: map[any]any{}}
+// newDecoder returns a decoder. shares is whether a node may recur.
+func newDecoder(ctx context.Context, shares bool) *decoder {
+	d := &decoder{ctx: ctx, identities: identitiesOf(ctx), decoded: map[decodedKey]reflect.Value{}}
+	if shares {
+		d.anys = map[any]any{}
+	}
+	return d
 }
 
 func (d *decoder) writeNodeJSON(buffer *bytes.Buffer, node any) error {
@@ -584,6 +590,9 @@ func (d *decoder) decodeMapKey(key string, v reflect.Value) error {
 // node recurs.
 func (d *decoder) nodeAny(node any) (any, error) {
 	node = unwrap(node)
+	if d.anys == nil {
+		return d.buildAny(node)
+	}
 	identity, ok := nodeIdentity(node)
 	if !ok {
 		return d.buildAny(node)
