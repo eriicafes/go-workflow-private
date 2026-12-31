@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -253,6 +254,35 @@ func TestSDKRecoveryQueuesEveryActiveRun(t *testing.T) {
 		if !want[id] {
 			t.Fatalf("recovered unknown run %s", id)
 		}
+	}
+}
+
+// TestConcurrentRecoveriesQueueEachRunOnce checks processes that recover the
+// same runs at once queue one flow for each, and that a run whose flow can't
+// be queued leaves the others.
+func TestConcurrentRecoveriesQueueEachRunOnce(t *testing.T) {
+	t.Parallel()
+	world := newTestWorld(t)
+	ctx := context.Background()
+	const runs = 700
+	if _, err := world.pool.Exec(ctx, `INSERT INTO workflow_runs (id, status, name, spec_version, deployment_id)
+		SELECT 'wrun_' || lpad(i::text, 26, '0'), 'running', 'wf', '9', '' FROM generate_series(1, $1::int) AS i`, runs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := world.pool.Exec(ctx, `INSERT INTO workflow_runs (id, status, name, spec_version, deployment_id) VALUES ('wrun_' || repeat('0', 600), 'running', 'wf', '9', '')`); err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			if err := world.recoverActiveRuns(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	if jobs, flows := jobCount(t, world), recoveryFlows(t, world); jobs != runs || len(flows) != runs {
+		t.Fatalf("recovery queued %d jobs for %d runs, want one for each of %d", jobs, len(flows), runs)
 	}
 }
 

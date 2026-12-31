@@ -80,30 +80,44 @@ type newJob struct {
 	maxAttempts int
 }
 
+func (j newJob) graphile() (graphile.NewJob, error) {
+	payload, err := json.Marshal(j.data)
+	return graphile.NewJob{
+		Task:        j.task,
+		Key:         j.data.key(),
+		Payload:     payload,
+		Delay:       j.delay,
+		Mode:        j.mode,
+		Priority:    j.priority,
+		MaxAttempts: j.maxAttempts,
+	}, err
+}
+
 // addJob adds job and returns its ID and the ID of the message it holds,
 // which is another's when graphile.UnsafeDedupe found one.
 func (w *World) addJob(ctx context.Context, db graphile.Querier, job newJob) (id int64, messageID string, err error) {
-	payload, err := json.Marshal(job.data)
+	adding, err := job.graphile()
 	if err != nil {
 		return 0, "", err
 	}
-	id, held, err := w.jobs.Add(ctx, db, graphile.NewJob{
-		Task:        job.task,
-		Key:         job.data.key(),
-		Payload:     payload,
-		Delay:       job.delay,
-		Mode:        job.mode,
-		Priority:    job.priority,
-		MaxAttempts: job.maxAttempts,
-	})
+	id, held, err := w.jobs.Add(ctx, db, adding)
 	if err != nil {
 		return 0, "", fmt.Errorf("workflow/postgres: queue: %w", err)
 	}
-	var data messageData
-	if err := json.Unmarshal(held, &data); err != nil {
-		return 0, "", fmt.Errorf("workflow/postgres: read the queued message: %w", err)
+	messageID, err = heldMessageID(held)
+	if err != nil {
+		return 0, "", err
 	}
-	return id, data.MessageID, nil
+	return id, messageID, nil
+}
+
+// heldMessageID returns the ID of the message a job's payload holds.
+func heldMessageID(payload []byte) (string, error) {
+	var data messageData
+	if err := json.Unmarshal(payload, &data); err != nil {
+		return "", fmt.Errorf("workflow/postgres: read the queued message: %w", err)
+	}
+	return data.MessageID, nil
 }
 
 // claimedJob is a job the World delivers.

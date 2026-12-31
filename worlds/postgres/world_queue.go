@@ -47,21 +47,76 @@ const (
 // nothing to run it. QueueOptions.Retention is a limit of queues that do
 // expire messages, which the runtime keeps a step's retries within.
 func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.QueueResult, error) {
-	return w.queue(ctx, input, w.taskOf(input.Opts.DeploymentID), "")
-}
-
-// queue is Queue for a job of task, under jobKey when it is set.
-func (w *World) queue(ctx context.Context, input worlds.QueueInput, task, jobKey string) (worlds.QueueResult, error) {
 	if err := ctx.Err(); err != nil {
 		return worlds.QueueResult{}, err
 	}
+	job, err := messageJob(input, w.taskOf(input.Opts.DeploymentID), "")
+	if err != nil {
+		return worlds.QueueResult{}, err
+	}
+	_, messageID, err := w.addJob(ctx, w.pool, job)
+	if err != nil {
+		return worlds.QueueResult{}, err
+	}
+	return worlds.QueueResult{MessageID: messageID}, nil
+}
+
+// QueueBatch queues the items in order, each as Queue does, without a round
+// trip for each, and reports an item that failed in its result.
+func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([]worlds.QueueBatchResult, error) {
+	return w.queueMany(ctx, len(input.Items), func(i int) (newJob, error) {
+		item := input.Items[i]
+		return messageJob(worlds.QueueInput{QueueName: input.QueueName, Message: item.Message, Opts: item.Opts}, w.taskOf(item.Opts.DeploymentID), "")
+	}), nil
+}
+
+// queueMany adds count jobs in order, each the one jobAt returns, and returns
+// the outcome of each. A job that failed leaves the others queued.
+func (w *World) queueMany(ctx context.Context, count int, jobAt func(int) (newJob, error)) []worlds.QueueBatchResult {
+	results := make([]worlds.QueueBatchResult, count)
+	fail := func(i int, err error) {
+		results[i] = worlds.QueueBatchResult{Err: err, Retryable: worlds.IsRetryableWorldError(err)}
+	}
+	jobs, indexes := make([]graphile.NewJob, 0, count), make([]int, 0, count)
+	for i := range count {
+		job, err := jobAt(i)
+		if err != nil {
+			fail(i, err)
+			continue
+		}
+		adding, err := job.graphile()
+		if err != nil {
+			fail(i, err)
+			continue
+		}
+		jobs, indexes = append(jobs, adding), append(indexes, i)
+	}
+	for n, added := range w.jobs.AddMany(ctx, jobs) {
+		i := indexes[n]
+		if added.Err != nil {
+			fail(i, fmt.Errorf("workflow/postgres: queue: %w", added.Err))
+			continue
+		}
+		messageID, err := heldMessageID(added.Payload)
+		if err != nil {
+			fail(i, err)
+			continue
+		}
+		results[i].MessageID = messageID
+	}
+	return results
+}
+
+// messageJob returns the job of task that holds a message, under jobKey when
+// it is set.
+func messageJob(input worlds.QueueInput, task, jobKey string) (newJob, error) {
 	message, err := json.Marshal(input.Message)
 	if err != nil {
-		return worlds.QueueResult{}, fmt.Errorf("workflow/postgres: queue: %w", err)
+		return newJob{}, fmt.Errorf("workflow/postgres: queue: %w", err)
 	}
 	route, err := worlds.RouteMessage(input.Message, worlds.QueueOptions{})
 	if err != nil {
-		return worlds.QueueResult{}, fmt.Errorf("workflow/postgres: queue: %w", err)
+		return newJob{}, fmt.Errorf("workflow/postgres: queue: %w", err)
 	}
 	prefix, id := "", input.QueueName
 	if workflowName, ok := worlds.QueueWorkflowName(input.QueueName); ok {
@@ -71,7 +126,7 @@ func (w *World) queue(ctx context.Context, input worlds.QueueInput, task, jobKey
 	if input.Opts.IdempotencyKey != "" && (route.SpecVersion >= worlds.SpecVersion || invoke != nil && invoke.StepID != "") {
 		mode = graphile.UnsafeDedupe
 	}
-	_, messageID, err := w.addJob(ctx, w.pool, newJob{
+	return newJob{
 		task: task,
 		data: messageData{
 			Attempt:        1,
@@ -87,17 +142,7 @@ func (w *World) queue(ctx context.Context, input worlds.QueueInput, task, jobKey
 		delay:       input.Opts.Delay,
 		mode:        mode,
 		maxAttempts: maxJobAttempts,
-	})
-	if err != nil {
-		return worlds.QueueResult{}, err
-	}
-	return worlds.QueueResult{MessageID: messageID}, nil
-}
-
-// QueueBatch queues the items one after another, and reports an item that
-// failed in its result.
-func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([]worlds.QueueBatchResult, error) {
-	return worlds.QueueEach(ctx, w.Queue, input), nil
+	}, nil
 }
 
 // taskOf returns the task whose workers deliver the messages addressed to a
