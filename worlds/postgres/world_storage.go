@@ -379,6 +379,7 @@ func (w *World) listEvents(ctx context.Context, runID worlds.RunID, correlationI
 	}
 	events, err := collect(rows, scan)
 	if errors.Is(err, errSkimmed) {
+		// An input can't be left out of every event, so the page is read whole.
 		return w.listEvents(ctx, runID, correlationID, pagination, worlds.EventsResolveDataAll)
 	}
 	if err != nil {

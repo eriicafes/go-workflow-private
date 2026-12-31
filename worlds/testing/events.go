@@ -488,7 +488,7 @@ func conformSkippedStepInputs(t *testing.T, world worlds.World) {
 		for i := range whole.Data {
 			event, data := fields(whole.Data[i])
 			got, gotData := fields(skipped.Data[i])
-			if creates := event.EventType == worlds.EventTypeStepCreated || worlds.StartCreatesStep(whole.Data[i].Data); creates {
+			if event.EventType == worlds.EventTypeStepCreated || worlds.StartCreatesStep(whole.Data[i].Data) {
 				if input, _ := data["input"].([]byte); !bytes.Equal(input, inputs[event.CorrelationID]) {
 					t.Fatalf("%s: %s has an input of %d bytes, want %d", name, event.CorrelationID, len(input), len(inputs[event.CorrelationID]))
 				}

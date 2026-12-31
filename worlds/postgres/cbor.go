@@ -43,6 +43,9 @@ var (
 	errSkimmed = errors.New("workflow/postgres: the ends of a CBOR column do not hold its fields")
 )
 
+// inputKey is the key of a step event's input, as appendCore reads it.
+var inputKey = append(appendHead(nil, cborText, uint64(len("input"))), "input"...)
+
 // encodeColumn returns value, one of the protocol's types, as a CBOR column.
 func encodeColumn(value any) ([]byte, error) {
 	data, err := protocol.Marshal(value)
@@ -319,13 +322,6 @@ func readHead(data []byte) (cborHead, []byte, error) {
 	copy(padded[8-size:], data[1:1+size])
 	head.n = binary.BigEndian.Uint64(padded[:])
 	return head, data[1+size:], nil
-}
-
-// inputKey is the key of a step event's input.
-var inputKey = appendText(nil, "input")
-
-func appendText(dst []byte, text string) []byte {
-	return append(appendHead(dst, cborText, uint64(len(text))), text...)
 }
 
 func appendHead(dst []byte, major byte, n uint64) []byte {
