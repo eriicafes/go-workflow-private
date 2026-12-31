@@ -35,64 +35,69 @@ func Call(ctx context.Context, store worlds.Store, call protocol.RulesCall) (pro
 	if config.Now != nil {
 		now = config.Now
 	}
-	start, err := protocol.Marshal(protocol.CallStart{ProtocolVersion: protocol.Version, Call: call, Now: timestamp(now()), Store: fromStoreConfig(config)})
-	if err != nil {
-		return protocol.WorldResult{}, nil, fmt.Errorf("%w: encode Store call: %w", worlds.ErrInternal, err)
-	}
 	instance, err := callInstances.acquire(ctx)
 	if err != nil {
 		return protocol.WorldResult{}, nil, err
 	}
-	result, handoffs, reusable, err := runCall(ctx, instance, store, start, call)
-	callInstances.release(ctx, instance, reusable)
-	return result, handoffs, err
+	defer callInstances.release(ctx, instance)
+	start, err := instance.message(ctx, func() ([]byte, error) {
+		return protocol.Marshal(protocol.CallStart{ProtocolVersion: protocol.Version, Call: call, Now: timestamp(now()), Store: fromStoreConfig(config)})
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return protocol.WorldResult{}, nil, ctx.Err()
+		}
+		return protocol.WorldResult{}, nil, fmt.Errorf("%w: encode Store call: %w", worlds.ErrInternal, err)
+	}
+	return runCall(ctx, instance, store, start, call)
 }
 
-// runCall runs one call session on instance, and reports whether instance
-// may run another.
-func runCall(ctx context.Context, instance *pooled, store worlds.Store, start []byte, call protocol.RulesCall) (protocol.WorldResult, []worlds.LockHandoff, bool, error) {
-	session, output, err := instance.StartCall(ctx, start)
-	instance.called()
+// runCall runs one call session on instance.
+func runCall(ctx context.Context, instance *pooled, store worlds.Store, start []byte, call protocol.RulesCall) (protocol.WorldResult, []worlds.LockHandoff, error) {
+	var session *native.CallSession
+	output, err := instance.call(func() (output []byte, err error) {
+		session, output, err = instance.StartCall(ctx, start)
+		return output, err
+	})
 	if status, ok := errors.AsType[*native.StatusError](err); ok && status.Status == statusUndecodable {
 		// The core could not read the call: an event its schema refuses.
-		return protocol.WorldResult{}, nil, true, fmt.Errorf("%w: %s", worlds.ErrEventInvalid, undecodableEvent(call, status.Message))
+		return protocol.WorldResult{}, nil, fmt.Errorf("%w: %s", worlds.ErrEventInvalid, undecodableEvent(call, status.Message))
 	}
 	if err != nil {
-		return protocol.WorldResult{}, nil, false, fmt.Errorf("%w: start Store call: %w", worlds.ErrInternal, err)
+		return protocol.WorldResult{}, nil, fmt.Errorf("%w: start Store call: %w", worlds.ErrInternal, err)
 	}
+	defer instance.free(func() error { return session.Free(ctx) })
 	var next protocol.CallNext
 	send := func(answer protocol.StoreAnswer) error {
 		message, err := protocol.Marshal(answer)
 		if err != nil {
 			return err
 		}
-		if output, err = session.Send(ctx, message); err != nil {
+		if output, err = instance.call(func() ([]byte, error) { return session.Send(ctx, message) }); err != nil {
 			return err
 		}
-		instance.called()
 		next = protocol.CallNext{}
 		return protocol.Unmarshal(output, &next)
 	}
 	if err := protocol.Unmarshal(output, &next); err != nil {
-		return protocol.WorldResult{}, nil, false, fmt.Errorf("%w: decode Store call request: %w", worlds.ErrInternal, err)
+		return protocol.WorldResult{}, nil, fmt.Errorf("%w: decode Store call request: %w", worlds.ErrInternal, err)
 	}
 	// failed is the Store's last failure, which the call's refusal reports
 	// as the Store returned it.
 	var failed error
 	for {
 		if done := next.Done; done != nil {
-			reusable := session.Free(ctx) == nil
 			handoffs := ToLockHandoffs(done.LockHandoffs)
 			if refusal := done.Result.Err; refusal != nil {
 				if failed != nil && refusal.Code == protocol.WorldErrorCodeInternal {
-					return protocol.WorldResult{}, handoffs, reusable, failed
+					return protocol.WorldResult{}, handoffs, failed
 				}
-				return protocol.WorldResult{}, handoffs, reusable, RulesError(*refusal)
+				return protocol.WorldResult{}, handoffs, RulesError(*refusal)
 			}
 			if done.Result.Ok == nil {
-				return protocol.WorldResult{}, handoffs, reusable, fmt.Errorf("%w: Store call answered nothing", worlds.ErrInternal)
+				return protocol.WorldResult{}, handoffs, fmt.Errorf("%w: Store call answered nothing", worlds.ErrInternal)
 			}
-			return *done.Result.Ok, handoffs, reusable, nil
+			return *done.Result.Ok, handoffs, nil
 		}
 		var sessionErr error
 		err := store.Transact(ctx, func(read worlds.StoreReader) (protocol.StoreCommit, error) {
@@ -115,14 +120,14 @@ func runCall(ctx context.Context, instance *pooled, store worlds.Store, start []
 			}
 		})
 		if sessionErr != nil {
-			return protocol.WorldResult{}, nil, false, fmt.Errorf("%w: Store call: %w", worlds.ErrInternal, sessionErr)
+			return protocol.WorldResult{}, nil, fmt.Errorf("%w: Store call: %w", worlds.ErrInternal, sessionErr)
 		}
 		answer := storeAnswer(err)
 		if answer.Failed != nil {
 			failed = err
 		}
 		if err := send(answer); err != nil {
-			return protocol.WorldResult{}, nil, false, fmt.Errorf("%w: Store call: %w", worlds.ErrInternal, err)
+			return protocol.WorldResult{}, nil, fmt.Errorf("%w: Store call: %w", worlds.ErrInternal, err)
 		}
 	}
 }
