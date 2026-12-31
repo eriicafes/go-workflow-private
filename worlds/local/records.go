@@ -125,7 +125,7 @@ func (s *store) scanRun(runID worlds.RunID, row interface{ Scan(...any) error })
 
 // putRun inserts or updates the run. An update keeps the run's tag, and its
 // event count when its log is longer. A run equal to the one the transaction
-// read, as after a step's event, has only its counters written.
+// read, as after a step's in-band event, has only its counters written.
 func (s *store) putRun(record runRecord) error {
 	if stored, ok := s.runs[record.RunID]; ok && reflect.DeepEqual(stored, record.Run) {
 		return s.exec("UPDATE runs SET seq = max(seq, ?), seq_in_band = ? WHERE run_id = ?", record.EventCount, record.SeqInBand, string(record.RunID))

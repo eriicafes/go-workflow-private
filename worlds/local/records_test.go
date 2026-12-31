@@ -209,15 +209,21 @@ func TestStepEventsLeaveTheRunDocument(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	appendEvent(t, world, runID, worlds.EventTypeStepCreated, "step", protocol.StepCreatedData{StepName: "s"})
+	// An in-band event moves the run's in-band count, and the others only its
+	// event count.
+	before := seqInBand(t, world, runID)
+	created := worlds.EventsCreateInput{RunID: runID, Event: worlds.EventsCreateRequest{EventType: worlds.EventTypeStepCreated, CorrelationID: "step", Data: marshalData(protocol.StepCreatedData{StepName: "s"})}, InBand: true, ExpectedSeqInBand: &before}
+	if _, err := world.EventsCreate(ctx, created); err != nil {
+		t.Fatal(err)
+	}
 	appendEvent(t, world, runID, worlds.EventTypeStepStarted, "step", nil)
 	appendEvent(t, world, runID, worlds.EventTypeStepCompleted, "step", nil)
 	if doc := scalar[string](t, world, query, string(runID)); doc != marked {
 		t.Fatalf("after a step's events the run's document is %s, want %s", doc, marked)
 	}
 	events, err := world.EventsList(ctx, worlds.EventsListInput{RunID: runID})
-	if err != nil || len(events.Data) != 5 || events.Snapshot.Seq != 5 {
-		t.Fatalf("events = %d snapshot = %+v err = %v, want 5 events", len(events.Data), events.Snapshot, err)
+	if err != nil || len(events.Data) != 5 || events.Snapshot.Seq != 5 || events.Snapshot.SeqInBand != before+1 {
+		t.Fatalf("events = %d snapshot = %+v err = %v, want 5 events, one of them in band", len(events.Data), events.Snapshot, err)
 	}
 
 	appendEvent(t, world, runID, worlds.EventTypeRunCompleted, "", nil)
