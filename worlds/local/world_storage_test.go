@@ -2021,3 +2021,31 @@ func TestSDKHookRetentionWithinTheConfiguredLimit(t *testing.T) {
 
 // timeOf returns the time at names.
 func timeOf(at protocol.Timestamp) time.Time { return time.UnixMilli(int64(at)).UTC() }
+
+// TestReplayReadLeavesOutLargeStepInputs checks a replay's read has the
+// inputs of steps under skippedInputBytes only.
+func TestReplayReadLeavesOutLargeStepInputs(t *testing.T) {
+	world := storageWorld(t, Config{})
+	runID := startedRun(t, world)
+	for id, size := range map[string]int{"step_small": 100, "step_large": 100_000} {
+		data := protocol.StepCreatedData{StepName: "sized", Input: make([]byte, size)}
+		appendEvent(t, world, runID, worlds.EventTypeStepCreated, id, data)
+	}
+	page, err := world.EventsList(context.Background(), worlds.EventsListInput{RunID: runID, ResolveData: worlds.EventsResolveDataSkipStepInputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := map[string]int{}
+	for _, event := range page.Data {
+		if event.EventType == worlds.EventTypeStepCreated {
+			var data protocol.StepCreatedData
+			if err := protocol.Unmarshal(event.Data, &data); err != nil || data.StepName != "sized" {
+				t.Fatalf("data of %s = %+v, %v", event.CorrelationID, data, err)
+			}
+			sizes[event.CorrelationID] = len(data.Input)
+		}
+	}
+	if len(sizes) != 2 || sizes["step_small"] != 100 || sizes["step_large"] != 0 {
+		t.Fatalf("input sizes = %v, want the small one only", sizes)
+	}
+}

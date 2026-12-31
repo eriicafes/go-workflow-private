@@ -1,6 +1,7 @@
 package postgresworld
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -36,7 +37,14 @@ const (
 	maxInteger = 1 << 53
 )
 
-var errColumn = errors.New("workflow/postgres: malformed CBOR column")
+var (
+	errColumn = errors.New("workflow/postgres: malformed CBOR column")
+	// errSkimmed reports that a column has to be read whole.
+	errSkimmed = errors.New("workflow/postgres: the ends of a CBOR column do not hold its fields")
+)
+
+// inputKey is the key of a step event's input, as appendCore reads it.
+var inputKey = append(appendHead(nil, cborText, uint64(len("input"))), "input"...)
 
 // encodeColumn returns value, one of the protocol's types, as a CBOR column.
 func encodeColumn(value any) ([]byte, error) {
@@ -101,6 +109,49 @@ func decodeCBOR(column []byte) ([]byte, error) {
 	}
 	data, _, err := appendCore(make([]byte, 0, len(column)), column)
 	return data, err
+}
+
+// decodeWithoutInput returns a CBOR column, a map of size bytes, as
+// decodeCBOR does but without its input, a byte string, given only the
+// column's first and last bytes. It returns errSkimmed for a column that is
+// not such a map, or whose other fields are not all in head and tail.
+func decodeWithoutInput(head, tail []byte, size int) ([]byte, error) {
+	object, rest, err := readHead(head)
+	if err != nil || object.major != cborMap || object.endless || object.n == 0 {
+		return nil, errSkimmed
+	}
+	var fields []byte
+	skipped := false
+	for range object.n {
+		key, value, err := appendCore(nil, rest)
+		if err != nil {
+			return nil, errSkimmed
+		}
+		if skipped || !bytes.Equal(key, inputKey) {
+			if fields, rest, err = appendCore(append(fields, key...), value); err != nil {
+				return nil, errSkimmed
+			}
+			continue
+		}
+		input, after, err := readHead(value)
+		if err == nil && input.major == cborTag && input.n == tagUint8Array {
+			input, after, err = readHead(after)
+		}
+		// The bytes of the column that follow the input's head.
+		following := size - (len(head) - len(after))
+		if err != nil || input.major != cborBytes || following < 0 || input.n > uint64(following) {
+			return nil, errSkimmed
+		}
+		following -= int(input.n)
+		if following > len(tail) {
+			return nil, errSkimmed
+		}
+		rest, skipped = tail[len(tail)-following:], true
+	}
+	if !skipped || len(rest) != 0 {
+		return nil, errSkimmed
+	}
+	return append(appendHead(nil, cborMap, object.n-1), fields...), nil
 }
 
 // appendColumn appends the first item of data to dst as cbor-x writes it,

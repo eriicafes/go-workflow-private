@@ -22,6 +22,25 @@ const txAttempts = 5
 // worlds.ResolveEventData keeps its metadata when payloads are omitted.
 const eventColumns = "run_id, id, type, coalesce(correlation_id, ''), payload_cbor, created_at, coalesce(spec_version, 0), coalesce(resume_id, ''), consumed_through"
 
+// Of a step event's data from skippedInputBytes, a read that may leave out
+// step inputs takes only its first and last inputEdgeBytes, which hold the
+// other fields. Smaller data is read whole: a delivery that resumes an inline
+// step then needs no second read for its input.
+const (
+	skippedInputBytes = 2 << 10
+	inputEdgeBytes    = 1 << 10
+)
+
+// skimmedEventColumns are the columns scanSkimmedEvent reads: eventColumns
+// with the ends of large step data, and that data's size, or 0 for data read
+// whole.
+var skimmedEventColumns = func() string {
+	large := "type IN ('step_created', 'step_started') AND octet_length(payload_cbor) >= " + strconv.Itoa(skippedInputBytes)
+	edge := strconv.Itoa(inputEdgeBytes)
+	ends := "CASE WHEN " + large + " THEN substring(payload_cbor for " + edge + ") || substring(payload_cbor from octet_length(payload_cbor) - " + edge + " + 1) ELSE payload_cbor END"
+	return strings.Replace(eventColumns, "payload_cbor", ends, 1) + ", CASE WHEN " + large + " THEN octet_length(payload_cbor) ELSE 0 END"
+}()
+
 func (w *World) RunsGet(ctx context.Context, input worlds.RunsGetInput) (worlds.Run, error) {
 	run, err := scanRun(w.pool.QueryRow(ctx, w.q(runSelect(input.ResolveData)+` WHERE r.id = $1`), input.RunID))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -346,7 +365,11 @@ func (w *World) listEvents(ctx context.Context, runID worlds.RunID, correlationI
 			q.where("id > " + q.arg(worlds.EventIDForSlot(slot)))
 		}
 	}
-	sql := `SELECT ` + eventColumns + ` FROM workflow.workflow_events` + q.clause() + " ORDER BY id"
+	columns, scan := eventColumns, scanEvent
+	if resolve == worlds.EventsResolveDataSkipStepInputs {
+		columns, scan = skimmedEventColumns, scanSkimmedEvent
+	}
+	sql := `SELECT ` + columns + ` FROM workflow.workflow_events` + q.clause() + " ORDER BY id"
 	if descending {
 		sql += " DESC"
 	}
@@ -354,7 +377,11 @@ func (w *World) listEvents(ctx context.Context, runID worlds.RunID, correlationI
 	if err != nil {
 		return worlds.PaginatedResponse[worlds.Event]{}, err
 	}
-	events, err := collect(rows, scanEvent)
+	events, err := collect(rows, scan)
+	if errors.Is(err, errSkimmed) {
+		// An input can't be left out of every event, so the page is read whole.
+		return w.listEvents(ctx, runID, correlationID, pagination, worlds.EventsResolveDataAll)
+	}
 	if err != nil {
 		return worlds.PaginatedResponse[worlds.Event]{}, err
 	}
@@ -644,19 +671,48 @@ func correlated(eventType worlds.EventType) bool {
 }
 
 func scanEvent(row pgx.Row) (worlds.Event, error) {
+	event, data, err := scanEventRow(row)
+	if err != nil {
+		return worlds.Event{}, err
+	}
+	event.Data, err = decodeCBOR(data)
+	return event, err
+}
+
+// scanSkimmedEvent reads the skimmedEventColumns of an event, without the
+// input of large step data. It returns errSkimmed when the ends of the data
+// don't hold its other fields.
+func scanSkimmedEvent(row pgx.Row) (worlds.Event, error) {
+	var size int
+	event, data, err := scanEventRow(row, &size)
+	if err != nil {
+		return worlds.Event{}, err
+	}
+	if size == 0 {
+		event.Data, err = decodeCBOR(data)
+		return event, err
+	}
+	if len(data) != 2*inputEdgeBytes {
+		return worlds.Event{}, errSkimmed
+	}
+	event.Data, err = decodeWithoutInput(data[:inputEdgeBytes], data[inputEdgeBytes:], size)
+	return event, err
+}
+
+// scanEventRow reads eventColumns, then more, and returns the event and its
+// data's column.
+func scanEventRow(row pgx.Row, more ...any) (worlds.Event, []byte, error) {
 	var event worlds.Event
 	var data []byte
 	var consumedThrough *int64
-	if err := row.Scan(&event.RunID, &event.EventID, &event.EventType, &event.CorrelationID, &data, &event.CreatedAt, &event.SpecVersion, &event.ResumeID, &consumedThrough); err != nil {
-		return worlds.Event{}, err
+	if err := row.Scan(append([]any{&event.RunID, &event.EventID, &event.EventType, &event.CorrelationID, &data, &event.CreatedAt, &event.SpecVersion, &event.ResumeID, &consumedThrough}, more...)...); err != nil {
+		return worlds.Event{}, nil, err
 	}
 	if consumedThrough != nil {
 		event.ConsumedThrough = new(uint64(*consumedThrough))
 	}
 	event.CreatedAt = event.CreatedAt.UTC()
-	var err error
-	event.Data, err = decodeCBOR(data)
-	return event, err
+	return event, data, nil
 }
 
 // slotOf returns the slot of an event ID, or 0 for none.
