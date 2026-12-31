@@ -126,10 +126,11 @@ func (a analytics) AttributesList(ctx context.Context, input worlds.AnalyticsAtt
 			if err := rows.Scan(&attribute.Key, &attribute.RunCount, &firstSeen, &lastSeen); err != nil {
 				return err
 			}
-			attribute.FirstSeenAt = time.UnixMilli(firstSeen).UTC()
-			if attribute.LastSeenAt, err = time.Parse(time.RFC3339Nano, lastSeen); err != nil {
+			updated, err := parseTime(lastSeen)
+			if err != nil {
 				return err
 			}
+			attribute.FirstSeenAt, attribute.LastSeenAt = time.UnixMilli(firstSeen).UTC(), time.UnixMilli(updated).UTC()
 			attributes = append(attributes, attribute)
 		}
 		return rows.Err()
@@ -175,7 +176,7 @@ func (f *analyticsFilter) runs(workflowName string, start, end *time.Time) error
 		return fmt.Errorf("%w: StartTime is after EndTime", worlds.ErrInvalidArgument)
 	}
 	completed := dateField("completedAt")
-	f.where("created_at <= ? AND ("+completed+" IS NULL OR "+completed+" >= ?)", millis(*end), start.UTC().Format(cursorTime))
+	f.where("created_at <= ? AND ("+completed+" IS NULL OR "+completed+" >= ?)", millis(*end), formatTime(millis(*start)))
 	return nil
 }
 

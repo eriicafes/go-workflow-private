@@ -62,7 +62,7 @@ mux.Handle(worldkit.BasePath, localworld.Handler(world, workflow.Registered()))
 | `QueueConcurrency` | `WORKFLOW_LOCAL_QUEUE_CONCURRENCY`, or 1000 | How many deliveries execute at once. |
 | `HookRetentionLimit` | `WORKFLOW_LOCAL_HOOK_RETENTION_LIMIT_DAYS`, or 30 days | The longest token retention a hook may ask for. A longer one is refused with `ErrEventInvalid`, or `ErrStartHookRejected` for a start hook. |
 | `RecoverActiveRuns` | `WORKFLOW_LOCAL_RECOVER_ACTIVE_RUNS`, or true | Whether opening the World queues its active runs again. See [Restart recovery](#restart-recovery). |
-| `Analytics` | `WORKFLOW_LOCAL_ANALYTICS`, or true | Whether the World serves its analytics namespace. When off, `Analytics()` returns nil. Its `RunsList` is newest first and pages with the same cursors as the World's `RunsList`. Its lists return 40 values by default and at most 100, and a time window selects the runs active in it. |
+| `Analytics` | `WORKFLOW_LOCAL_ANALYTICS`, or true | Whether the World serves its analytics namespace. When off, `Analytics()` returns nil. |
 | `DeploymentAffinity` | false | Declares that the executor delivers each delivery to its deployment, as a `remoteworld.Executor` with a `FlowURLFunc` does. See [Deployments](/docs/tooling/world-remote#deployments). |
 | `Now` | `time.Now` | The time the World decides calls by, such as the time it records an event at or a lock's lease expires by. Deliveries and waiting reads keep to `time.Now`. |
 
@@ -186,6 +186,10 @@ with the code `internal_error`.
   then ID. The cursor is `<time>|<id>`, such as
   `2026-01-02T03:04:05.006Z|step_01J…`. A cursor that does not parse starts
   from the first page.
+- **Analytics.** `Analytics().RunsList` is newest first, with the cursors of
+  the World's `RunsList`, and `AttributesList` is by key. A page of either holds
+  40 values by default and at most 100, and a time window selects the runs
+  active in it.
 - **Events** are paged by position. The cursor is `key:<event ID>`; a bare
   event ID and `<time>|<event ID>` are read too, and a cursor that names no
   event starts from the first page. A page ends early, with `HasMore`, once
