@@ -155,13 +155,16 @@ func (w *World) StepsGet(ctx context.Context, input worlds.StepsGetInput) (world
 	}
 	key, run := stepKey(string(input.RunID), string(input.StepID)), runKey(string(input.RunID))
 	items, err := w.items(ctx, key, run)
-	if err == nil && items[itemID(run)][pendingViews] != nil {
-		if err = w.writeViews(ctx, input.RunID); err == nil {
-			items, err = w.items(ctx, key)
-		}
-	}
 	if err != nil {
 		return worlds.Step{}, err
+	}
+	if items[itemID(run)][pendingViews] != nil {
+		if err := w.writeViews(ctx, input.RunID); err != nil {
+			return worlds.Step{}, err
+		}
+		if items, err = w.items(ctx, key); err != nil {
+			return worlds.Step{}, err
+		}
 	}
 	item := items[itemID(key)]
 	if item == nil {

@@ -268,8 +268,8 @@ func (s *rulesStore) prefetch(ctx context.Context, reads []protocol.RulesRead) e
 		if err := s.w.writeViews(ctx, worlds.RunID(readString(item, "runId"))); err != nil {
 			return err
 		}
-		for _, key := range first {
-			delete(s.items, itemID(key))
+		for _, stale := range first {
+			delete(s.items, itemID(stale))
 		}
 		s.conditioned = slices.DeleteFunc(s.conditioned, func(id string) bool { return !s.has(keyOf(id)) })
 		return s.prefetch(ctx, reads)
