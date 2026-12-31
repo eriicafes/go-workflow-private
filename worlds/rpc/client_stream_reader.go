@@ -42,7 +42,8 @@ const (
 func (c *Client) StreamsGet(ctx context.Context, input worlds.StreamsGetInput) (worlds.StreamRead, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	read := &streamRead{ctx: ctx, client: c, input: input}
-	// The response is closed once its reader is gone.
+	// A StreamRead has no Close: its response is closed once nothing
+	// references it.
 	runtime.AddCleanup(read, func(cancel context.CancelFunc) { cancel() }, cancel)
 	return read, nil
 }
@@ -132,9 +133,6 @@ func (r *streamRead) Next() ([]worlds.StreamChunk, error) {
 	}
 }
 
-// lostResponseError is why a response, or the request for one, was lost.
-type lostResponseError struct{ error }
-
 // readFrame returns the next frame of the response, making the request when
 // there is none. It returns a lostResponseError when the read can be made
 // again.
@@ -189,6 +187,9 @@ func (r *streamRead) close() {
 	_ = r.response.Body.Close()
 	r.response, r.body = nil, nil
 }
+
+// lostResponseError is why a response, or the request for one, was lost.
+type lostResponseError struct{ error }
 
 // silentReader starts silence again with any bytes it reads.
 type silentReader struct {
