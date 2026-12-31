@@ -121,12 +121,15 @@ func TestInstancePoolBoundsLargeMessages(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		pool := newInstancePool(1)
-		first, second := acquire(t, pool), (*pooled)(nil)
+		first := acquire(t, pool)
 		first.letStart()
-		second = acquire(t, pool)
+		second := acquire(t, pool)
 		encoded := 0
 		encode := func(size int) func() ([]byte, error) {
-			return func() ([]byte, error) { encoded++; return make([]byte, size), nil }
+			return func() ([]byte, error) {
+				encoded++
+				return make([]byte, size), nil
+			}
 		}
 		send := func(session *pooled, size int) {
 			if message, err := session.message(ctx, encode(size)); err != nil || len(message) != size {
