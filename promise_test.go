@@ -86,7 +86,6 @@ func TestSettledResultsDecodeOncePerReplayWhileAGroupWaits(t *testing.T) {
 				if got, most := countedOutputs.Load(), members*replays.Load(); got > most {
 					t.Fatalf("decoded %d outputs %d times in %d replays, want at most %d", members, got, replays.Load(), most)
 				}
-				t.Logf("decoded %d outputs %d times in %d replays", members, countedOutputs.Load(), replays.Load())
 			})
 		})
 	}
