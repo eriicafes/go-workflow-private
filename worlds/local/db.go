@@ -50,19 +50,70 @@ type database struct {
 	read  *sql.DB
 	// writes and reads are the statements prepared on write and read.
 	writes, reads *statements
-	// watch is the connection waiters read version on.
+	// watch is a connection that never writes, which changedElsewhere reads
+	// the data version on.
 	watch *sql.DB
-	// version reads the data version, which moves when another connection
-	// commits.
-	version *sql.Stmt
+	// watched and written are the data versions changedElsewhere last read
+	// on watch and on write.
+	watched, written dataVersion
 }
 
-// dataVersion returns the database's data version as the watching
-// connection sees it: it moves when another connection, of this process or
-// another, commits a change.
-func (db *database) dataVersion(ctx context.Context) (int64, error) {
-	var version int64
-	err := db.version.QueryRowContext(ctx).Scan(&version)
+// dataVersion is SQLite's PRAGMA data_version, which moves when a connection
+// other than the one it is read on commits. A pool replaces a connection
+// whose query was cancelled, and the versions of two connections do not
+// compare, so it holds the connection too.
+type dataVersion struct {
+	conn  any
+	value int64
+}
+
+// maxVersionWait is how long changedElsewhere waits for a connection.
+const maxVersionWait = 20 * time.Millisecond
+
+// changedElsewhere reports whether a connection outside db, in another
+// process or not, committed since the last call, or since the database was
+// opened. It reports true when it cannot tell. Only one call may run at once.
+//
+// The version read on watch moves with every commit, and the one read on
+// write, the only connection db writes on, with those of others. write is
+// read only once watch moved, so without commits the check never waits for
+// this process's writes.
+func (db *database) changedElsewhere(ctx context.Context) bool {
+	watched, err := readVersion(ctx, db.watch, maxVersionWait)
+	if err != nil {
+		return true
+	}
+	if watched == db.watched {
+		return false
+	}
+	db.watched = watched
+	written, err := readVersion(ctx, db.write, maxVersionWait)
+	if err != nil {
+		return true
+	}
+	changed := written != db.written
+	db.written = written
+	return changed
+}
+
+// readVersion returns the data version read on the connection of pool,
+// waiting at most wait for it to be free.
+func readVersion(ctx context.Context, pool *sql.DB, wait time.Duration) (dataVersion, error) {
+	free, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	conn, err := pool.Conn(free)
+	if err != nil {
+		return dataVersion{}, err
+	}
+	defer conn.Close()
+	var version dataVersion
+	if err := conn.Raw(func(driverConn any) error {
+		version.conn = driverConn
+		return nil
+	}); err != nil {
+		return dataVersion{}, err
+	}
+	err = conn.QueryRowContext(ctx, "PRAGMA data_version").Scan(&version.value)
 	return version, err
 }
 
@@ -105,9 +156,6 @@ func (db *database) close() error {
 		if prepared != nil {
 			errs = append(errs, prepared.close())
 		}
-	}
-	if db.version != nil {
-		errs = append(errs, db.version.Close())
 	}
 	for _, conns := range []*sql.DB{db.watch, db.read} {
 		if conns != nil {
@@ -277,7 +325,10 @@ func openDatabase(ctx context.Context, dir string) (*database, error) {
 	}
 	db.watch.SetMaxOpenConns(1)
 	db.watch.SetConnMaxIdleTime(0)
-	if db.version, err = db.watch.PrepareContext(ctx, "PRAGMA data_version"); err != nil {
+	if db.watched, err = readVersion(ctx, db.watch, busyTimeout); err != nil {
+		return nil, errors.Join(err, db.close())
+	}
+	if db.written, err = readVersion(ctx, db.write, busyTimeout); err != nil {
 		return nil, errors.Join(err, db.close())
 	}
 	return db, nil

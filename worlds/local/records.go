@@ -40,6 +40,15 @@ type store struct {
 	tag string
 	// now is the World's Config.Now.
 	now func() time.Time
+	// changed is what the transaction changed that something may wait on, in
+	// a write transaction. The methods that write the rows a waiter reads add
+	// to it.
+	changed map[subject]struct{}
+}
+
+// change adds a subject to what the transaction changed.
+func (s *store) change(kind subjectKind, id string) {
+	s.changed[subject{kind, id}] = struct{}{}
 }
 
 // tagged returns the condition on column that limits rows to the store's tag,
@@ -104,6 +113,9 @@ func (s *store) putRun(record runRecord) error {
 	if err != nil {
 		return fmt.Errorf("workflow/local: encode run: %w", err)
 	}
+	if record.Status.Terminal() {
+		s.change(runEnd, string(record.RunID))
+	}
 	return s.exec(`INSERT INTO runs (run_id, tag, workflow_name, status, created_at, seq, seq_in_band, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (run_id) DO UPDATE SET status = excluded.status, seq = max(seq, excluded.seq), seq_in_band = excluded.seq_in_band, doc = excluded.doc`,
 		string(record.RunID), s.tagValue(), record.WorkflowName, string(record.Status), millis(record.CreatedAt), record.EventCount, record.SeqInBand, string(doc))
@@ -156,6 +168,7 @@ func (s *store) insertEvent(event worlds.Event) error {
 	if err != nil {
 		return fmt.Errorf("workflow/local: encode event: %w", err)
 	}
+	s.change(runEvents, string(event.RunID))
 	return s.exec("INSERT INTO events (run_id, seq, event_type, correlation_id, doc) VALUES (?, ?, ?, ?, ?)",
 		string(event.RunID), eventSlot(event), string(event.EventType), nullable(event.CorrelationID), string(doc))
 }
@@ -166,6 +179,7 @@ func (s *store) updateEvent(event worlds.Event) error {
 	if err != nil {
 		return fmt.Errorf("workflow/local: encode event: %w", err)
 	}
+	s.change(runEvents, string(event.RunID))
 	return s.exec("UPDATE events SET doc = ? WHERE run_id = ? AND seq = ?", string(doc), string(event.RunID), eventSlot(event))
 }
 

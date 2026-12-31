@@ -77,6 +77,7 @@ func (w *World) writeStream(ctx context.Context, input worlds.StreamsCreateWrite
 				return err
 			}
 		}
+		s.change(streamChunks, input.Name)
 		for index, chunk := range fresh {
 			if chunk == nil {
 				chunk = []byte{}
@@ -103,13 +104,15 @@ func (w *World) StreamsClose(ctx context.Context, input worlds.StreamsCloseInput
 				return err
 			}
 		}
+		s.change(streamChunks, input.Name)
 		return s.exec("INSERT INTO stream_chunks (run_id, name, idx, tag, data, eof) VALUES (?, ?, ?, ?, NULL, 1)", string(input.RunID), input.Name, count+1, s.tagValue())
 	})
 }
 
 func (w *World) StreamsGetChunks(ctx context.Context, input worlds.StreamsGetChunksInput) (worlds.StreamChunksResponse, error) {
-	// Sleep on this process's commits, polling for other processes', until a
-	// chunk past the cursor exists, the stream is done, or Wait elapses.
+	// Sleep on this process's writes to the stream and other processes'
+	// commits, until a chunk past the cursor exists, the stream is done, or
+	// Wait elapses.
 	start := parseChunkCursor(input.Cursor)
 	if input.Cursor == "" {
 		var err error
@@ -125,21 +128,21 @@ func (w *World) StreamsGetChunks(ctx context.Context, input worlds.StreamsGetChu
 	timer := time.NewTimer(input.Wait)
 	defer timer.Stop()
 	for {
-		mark, err := w.mark(ctx)
-		if err != nil {
-			return worlds.StreamChunksResponse{}, err
-		}
+		changed, release := w.signals.wait(subject{streamChunks, input.Name})
 		var result worlds.StreamChunksResponse
 		ready := false
-		err = w.read(ctx, func(s *store) error {
+		err := w.read(ctx, func(s *store) error {
 			var err error
 			result, ready, err = s.readChunks(input.Name, start, limit)
 			return err
 		})
 		if err != nil || ready || !time.Now().Before(deadline) {
+			release()
 			return result, err
 		}
-		if err := w.waitChange(ctx, mark, timer.C); err != nil {
+		err = waitChange(ctx, changed, timer.C)
+		release()
+		if err != nil {
 			return worlds.StreamChunksResponse{}, err
 		}
 	}
@@ -225,6 +228,7 @@ func (s *store) endPurgedStream(runID worlds.RunID, name string) (bool, error) {
 	if err != nil || !worlds.RunDataExpired(run.Run, s.now()) {
 		return false, err
 	}
+	s.change(streamChunks, name)
 	return true, s.exec("INSERT INTO stream_chunks (name, idx, run_id, tag, data, eof) VALUES (?, 0, ?, ?, NULL, 1)", name, string(runID), s.tagValue())
 }
 

@@ -107,6 +107,7 @@ func (s *store) purgeRun(runID worlds.RunID, purgedBefore bool) error {
 		if value.tag.Valid {
 			tag = value.tag.String
 		}
+		s.change(streamChunks, value.name)
 		if err := s.exec("INSERT INTO stream_chunks (name, idx, run_id, tag, data, eof) VALUES (?, 0, ?, ?, NULL, 1)", value.name, string(runID), tag); err != nil {
 			return err
 		}

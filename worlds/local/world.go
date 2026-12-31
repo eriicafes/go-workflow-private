@@ -21,14 +21,9 @@ import (
 	"github.com/eriicafes/go-workflow/worlds/worldkit"
 )
 
-const (
-	// defaultDir is the data directory when neither Config.DataDir nor
-	// WORKFLOW_LOCAL_DATA_DIR names one.
-	defaultDir = ".workflow-data"
-	// pollInterval is how often waiters check the database's data version
-	// for writes made by other processes.
-	pollInterval = 100 * time.Millisecond
-)
+// defaultDir is the data directory when neither Config.DataDir nor
+// WORKFLOW_LOCAL_DATA_DIR names one.
+const defaultDir = ".workflow-data"
 
 // ErrClosed is returned by World methods called after Close.
 var ErrClosed = errors.New("workflow/local: world is closed")
@@ -114,8 +109,8 @@ type World struct {
 	workers *sync.WaitGroup
 	runtime *worldkit.Runtime
 
-	changesMu sync.Mutex
-	changes   chan struct{}
+	// signals wakes the World's waiters.
+	signals signals
 
 	queue *queue
 	// execute executes a delivery with the World's executor, posts it to
@@ -169,7 +164,6 @@ func Open(ctx context.Context, config Config) (*World, error) {
 		deploymentAffinity: config.DeploymentAffinity,
 		now:                config.Now,
 		workers:            &sync.WaitGroup{},
-		changes:            make(chan struct{}),
 	}
 	if world.now == nil {
 		world.now = time.Now
@@ -183,6 +177,7 @@ func Open(ctx context.Context, config Config) (*World, error) {
 	if world.db, err = openDatabase(ctx, world.dir); err != nil {
 		return nil, err
 	}
+	world.signals.db = world.db
 	world.parent = context.WithoutCancel(ctx)
 	world.ctx, world.cancel = context.WithCancel(world.parent)
 	if enabled(config.RecoverActiveRuns, "WORKFLOW_LOCAL_RECOVER_ACTIVE_RUNS") {
@@ -235,7 +230,7 @@ func (w *World) Close() error {
 	cancel, workers := w.cancel, w.workers
 	w.mu.Unlock()
 	cancel()
-	w.signal()
+	w.signals.close()
 	workers.Wait()
 	return w.db.close()
 }
@@ -258,9 +253,10 @@ func (w *World) Clear(ctx context.Context) error {
 	w.workers = &sync.WaitGroup{}
 	w.mu.Unlock()
 	cancel()
-	w.signal()
 	workers.Wait()
-	if err := db.update(ctx, func(tx *sqlTx) error { return clearTag(ctx, tx, w.tag) }); err != nil {
+	err = db.update(ctx, func(tx *sqlTx) error { return clearTag(ctx, tx, w.tag) })
+	w.signals.signalAll()
+	if err != nil {
 		return err
 	}
 	db.maintain(ctx)
@@ -332,7 +328,8 @@ func (w *World) read(ctx context.Context, fn func(*store) error) error {
 }
 
 // write runs fn in a write transaction, which commits when fn returns nil,
-// and signals waiters after a commit.
+// and then wakes the waiters of what fn changed. It wakes them when the
+// commit fails too, as it may have taken effect.
 func (w *World) write(ctx context.Context, fn func(*store) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -341,66 +338,11 @@ func (w *World) write(ctx context.Context, fn func(*store) error) error {
 	if err != nil {
 		return err
 	}
-	err = db.update(ctx, func(tx *sqlTx) error { return fn(&store{ctx: ctx, q: db.writes.in(tx), tag: w.tag, now: w.now}) })
+	changed := map[subject]struct{}{}
+	err = db.update(ctx, func(tx *sqlTx) error {
+		return fn(&store{ctx: ctx, q: db.writes.in(tx), tag: w.tag, now: w.now, changed: changed})
+	})
+	w.signals.signal(changed)
 	db.writes.prepare(ctx)
-	if err != nil {
-		return err
-	}
-	w.signal()
-	return nil
-}
-
-// mark returns the waiter's mark.
-func (w *World) mark(ctx context.Context) (mark, error) {
-	w.changesMu.Lock()
-	changed := w.changes
-	w.changesMu.Unlock()
-	db, err := w.usable()
-	if err != nil {
-		return mark{}, err
-	}
-	version, err := db.dataVersion(ctx)
-	return mark{changed: changed, version: version}, err
-}
-
-func (w *World) signal() {
-	w.changesMu.Lock()
-	close(w.changes)
-	w.changes = make(chan struct{})
-	w.changesMu.Unlock()
-}
-
-// waitChange waits until this process commits a change after m, the
-// timer fires or ctx ends. Every pollInterval it checks the data version
-// for a change another process committed, without reading the data.
-func (w *World) waitChange(ctx context.Context, m mark, timer <-chan time.Time) error {
-	poll := time.NewTicker(pollInterval)
-	defer poll.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer:
-			return nil
-		case <-m.changed:
-			return nil
-		case <-poll.C:
-			db, err := w.usable()
-			if err != nil {
-				return err
-			}
-			version, err := db.dataVersion(ctx)
-			if err != nil || version != m.version {
-				return err
-			}
-		}
-	}
-}
-
-// mark is what a waiter takes before it reads, so a change made while it
-// reads is never missed: the channel the next change this process commits
-// closes, and the database's data version.
-type mark struct {
-	changed <-chan struct{}
-	version int64
+	return err
 }
