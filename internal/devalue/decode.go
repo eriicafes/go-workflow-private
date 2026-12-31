@@ -151,9 +151,9 @@ type typedItems struct {
 	first *any
 }
 
-// nodeIdentity returns what makes node one object: a frozen
-// node or an object by its address, and a non-empty array by its items', as
-// is a reduced type's.
+// nodeIdentity returns what makes node one object: the address of a frozen
+// node or an object, that of a non-empty array's items, and for a reduced type
+// over such an array its typedItems.
 func nodeIdentity(node any) (any, bool) {
 	switch node := node.(type) {
 	case *frozen, *Object:

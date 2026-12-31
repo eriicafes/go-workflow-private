@@ -211,12 +211,12 @@ func TestUnmarshalAnyKeepsRandomSharing(t *testing.T) {
 	random := rand.New(rand.NewPCG(1, 2))
 	for round := range 2000 {
 		// Rounds from 1000 on are too large to compare copied out.
-		deep := round >= 1000
+		deep, size := round >= 1000, 8
+		if deep {
+			size = 60
+		}
 		values := []any{"a", 1.5, nil, true}
-		for i := range 60 {
-			if !deep && i == 8 {
-				break
-			}
+		for range size {
 			pick := func() any {
 				if deep {
 					return values[len(values)-1]
