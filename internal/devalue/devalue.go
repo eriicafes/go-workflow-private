@@ -12,7 +12,7 @@
 // equal ones apart, as devalue writes objects. A slice's identity is its
 // first item's address and its length; an empty slice has none. Decoding
 // gives a node the payload shares one Go value wherever the Go type is a
-// pointer, map or slice.
+// pointer, map or slice, or an any that holds a map or slice.
 //
 // Values are encoded to, and decoded from, a tree of nodes: nil for null,
 // Undefined, bool, string, Number, []any, *Object, Typed for a reduced type,
