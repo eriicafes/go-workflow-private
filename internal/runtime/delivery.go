@@ -23,10 +23,15 @@ type delivery struct {
 	// stepsCtx bounds the steps the core starts: they run until they
 	// return, unless the delivery fails first.
 	stepsCtx context.Context
-	// inbox holds the answers of the World calls, replays, steps, timers and
-	// push.
+	// inbox holds the answers of the World calls, Store transaction, replays,
+	// steps, timers and push.
 	inbox inbox
-	// working counts the World calls and the replay in flight.
+	// transaction takes the core's next request of the open Store
+	// transaction; it is nil when none is open. The core has one open at a
+	// time.
+	transaction chan storeRequest
+	// working counts the World calls, the Store transaction and the replay in
+	// flight.
 	working sync.WaitGroup
 	// stop ends the timers and push once the delivery ends.
 	stop []func()
@@ -45,7 +50,6 @@ type delivery struct {
 // run carries out turns until the core is done with the delivery.
 func (d *delivery) run(ctx context.Context, turn protocol.Turn) (protocol.ActionDone, error) {
 	queue := turn.Actions
-	var answers []protocol.Answer
 	// The calls the core no longer waits for, such as a read past its
 	// deadline, end with the delivery.
 	callsCtx, stopCalls := context.WithCancel(ctx)
@@ -86,13 +90,14 @@ func (d *delivery) run(ctx context.Context, turn protocol.Turn) (protocol.Action
 				if cancel, ok := reads[action.CancelCall.ID]; ok {
 					cancel()
 				}
-			case action.Read != nil, action.Commit != nil:
-				answer, rest, err := d.transact(ctx, action)
-				if err != nil {
+			case action.Read != nil:
+				if err := d.askStore(callsCtx, storeRequest{reads: action.Read.Reads}); err != nil {
 					return protocol.ActionDone{}, err
 				}
-				answers = append(answers, answer)
-				queue = append(queue, rest...)
+			case action.Commit != nil:
+				if err := d.askStore(callsCtx, storeRequest{commit: &action.Commit.Commit}); err != nil {
+					return protocol.ActionDone{}, err
+				}
 			case action.Replay != nil:
 				// The World calls in flight are answered while it replays.
 				jobs := action.Replay.Jobs
@@ -143,18 +148,15 @@ func (d *delivery) run(ctx context.Context, turn protocol.Turn) (protocol.Action
 			}
 		}
 		ending = ending[:0]
-		if len(answers) == 0 {
-			select {
-			case <-ctx.Done():
-				return protocol.ActionDone{}, ctx.Err()
-			case <-d.inbox.signal:
-			}
+		select {
+		case <-ctx.Done():
+			return protocol.ActionDone{}, ctx.Err()
+		case <-d.inbox.signal:
 		}
-		arrived, err := d.inbox.take()
+		answers, err := d.inbox.take()
 		if err != nil {
 			return protocol.ActionDone{}, err
 		}
-		answers = append(answers, arrived...)
 		if len(answers) == 0 {
 			continue
 		}
@@ -162,12 +164,15 @@ func (d *delivery) run(ctx context.Context, turn protocol.Turn) (protocol.Action
 			if answer.StepDone != nil {
 				ending = append(ending, answer.StepDone.StepID)
 			}
+			if answer.Store != nil && answer.Store.Answer.Records == nil {
+				d.transaction = nil
+			}
 		}
 		next, err := d.feed(ctx, answers)
 		if err != nil {
 			return protocol.ActionDone{}, err
 		}
-		queue, answers = next.Actions, nil
+		queue = next.Actions
 	}
 }
 
@@ -300,59 +305,51 @@ func (d *delivery) close() {
 	d.discardWorkflow()
 }
 
-// transact runs the Store transaction action opens, a write the core
-// decides in the delivery, and returns the answer to its commit with the
-// actions of the turns the core returned for its reads other than the
-// transaction's own.
-func (d *delivery) transact(ctx context.Context, action protocol.Action) (protocol.Answer, []protocol.Action, error) {
+// askStore passes the core's request to the open Store transaction, or opens
+// one with it on a goroutine of its own, which sends the records its reads
+// find and the answer to its commit to the inbox. The delivery goes on
+// meanwhile, so the core takes the steps that return while a write commits,
+// and runs ahead of it. A panic in the Store ends the process, as one in a
+// World call does.
+func (d *delivery) askStore(ctx context.Context, request storeRequest) error {
 	if d.store == nil {
-		return protocol.Answer{}, nil, fmt.Errorf("%w: native core read records of a World that is not a Store", worlds.ErrInternal)
+		return fmt.Errorf("%w: native core read records of a World that is not a Store", worlds.ErrInternal)
 	}
-	var sessionErr error
-	var committed protocol.StoreCommit
-	var rest []protocol.Action
-	err := d.store.Transact(ctx, func(read worlds.StoreReader) (protocol.StoreCommit, error) {
-		for {
-			switch {
-			case action.Read != nil:
-				records, err := read(action.Read.Reads)
-				if err != nil {
-					return protocol.StoreCommit{}, err
-				}
-				answer := protocol.StoreAnswer{Records: &protocol.StoreAnswerRecords{Records: records}}
-				turn, err := d.feed(ctx, []protocol.Answer{{Store: &protocol.AnswerStore{Answer: answer}}})
-				if err != nil {
-					sessionErr = err
-					return protocol.StoreCommit{}, err
-				}
-				action = protocol.Action{}
-				for _, next := range turn.Actions {
-					if (next.Read != nil || next.Commit != nil) && action.Read == nil && action.Commit == nil {
-						action = next
-					} else {
-						rest = append(rest, next)
-					}
-				}
-			case action.Commit != nil:
-				committed = action.Commit.Commit
-				return committed, nil
-			default:
-				sessionErr = fmt.Errorf("%w: Store transaction ended without a commit", worlds.ErrInternal)
-				return protocol.StoreCommit{}, sessionErr
+	if d.transaction != nil {
+		d.transaction <- request
+		return nil
+	}
+	requests := make(chan storeRequest, 1)
+	d.transaction = requests
+	send := func(answer protocol.StoreAnswer) {
+		d.inbox.put(protocol.Answer{Store: &protocol.AnswerStore{Answer: answer}})
+	}
+	d.working.Go(func() {
+		ended := false
+		commit, err := transact(ctx, d.store, request, func(records []protocol.RulesRecord) (storeRequest, error) {
+			send(protocol.StoreAnswer{Records: &protocol.StoreAnswerRecords{Records: records}})
+			select {
+			case request := <-requests:
+				return request, nil
+			case <-ctx.Done():
+				ended = true
+				return storeRequest{}, ctx.Err()
 			}
+		})
+		if ended {
+			// The delivery is over, and the core's request with it.
+			return
 		}
+		result := storeAnswer(err)
+		if result.Failed != nil {
+			d.failed.add(result.Failed.Error, err)
+		}
+		if result.Committed != nil {
+			d.observeCommit(ctx, commit)
+		}
+		send(result)
 	})
-	if sessionErr != nil {
-		return protocol.Answer{}, nil, sessionErr
-	}
-	answer := storeAnswer(err)
-	if answer.Failed != nil {
-		d.failed.add(answer.Failed.Error, err)
-	}
-	if answer.Committed != nil {
-		d.observeCommit(ctx, committed)
-	}
-	return protocol.Answer{Store: &protocol.AnswerStore{Answer: answer}}, rest, nil
+	return nil
 }
 
 // observeCommit records the run a committed run_started of the delivery
@@ -375,8 +372,8 @@ func (d *delivery) observeCommit(ctx context.Context, commit protocol.StoreCommi
 	}
 }
 
-// inbox holds the answers the World calls, replays, steps, timers and push
-// send the delivery.
+// inbox holds the answers the World calls, Store transaction, replays, steps,
+// timers and push send the delivery.
 type inbox struct {
 	mu      sync.Mutex
 	answers []protocol.Answer
