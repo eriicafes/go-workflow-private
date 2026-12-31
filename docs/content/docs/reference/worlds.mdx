@@ -660,6 +660,29 @@ gone at a time.
 | `StreamsGetInfo` | Tail index and whether the stream is done. |
 | `StreamsList` | Stream names of a run. |
 
+A stream reader calls `StreamsGetChunks` for each page. A World that can hold a
+connection for a read implements the optional `StreamGetter` interface, which a
+reader uses instead:
+
+```go
+type StreamGetter interface {
+	StreamsGet(context.Context, StreamsGetInput) (StreamRead, error)
+}
+
+type StreamsGetInput struct {
+	RunID      RunID
+	Name       string
+	StartIndex int // negative counts back from the end
+}
+
+type StreamRead interface {
+	Next() ([]StreamChunk, error) // blocks for a chunk, and returns io.EOF at the stream's end
+}
+```
+
+A read lasts until its context is done, but a caller may stop reading without
+notice, so the World bounds how long an unread one holds its connection.
+
 Streams have no exclusive writers: any number of writers append to a stream at
 once and their chunks interleave. `CreateStreamWriteSession` returns a `StreamWriteSession`
 for one writer, through the optional `StreamWriteSessionCreator` interface when the

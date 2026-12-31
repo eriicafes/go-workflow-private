@@ -551,6 +551,82 @@ func TestARemoteWorldWritesStreamsOverTheSocket(t *testing.T) {
 	}
 }
 
+// TestARemoteWorldReadsAStreamWithOneRequest checks that a reader holds one
+// response, and that one of a World that hides StreamsGet pages through the
+// same values.
+func TestARemoteWorldReadsAStreamWithOneRequest(t *testing.T) {
+	registry := new(workflow.Registry)
+	workflow.Register(registry, func(context.Context, clientInput) (clientOutput, error) {
+		return clientOutput{}, nil
+	})
+	world := testsupport.New(t, registry)
+	defer world.Close()
+	var gets, pages atomic.Int32
+	handler := rpc.NewServer(world)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path.Base(r.URL.Path) {
+		case "streams.read":
+			gets.Add(1)
+		case "streams.getChunks":
+			pages.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	remote, err := remoteworld.Connect(t.Context(), rpc.NewClient(server.URL+basePath), remoteworld.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(workflow.NewContext(context.Background(), remote), 30*time.Second)
+	defer cancel()
+	run, err := workflow.Start(ctx, clientInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := run.Writer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 350
+	for i := range count {
+		if err := writer.WriteValue(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.CloseStream(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		world       worlds.World
+		gets, pages int32
+	}{{remote, 1, 0}, {plainWorld{remote}, 0, 4}} {
+		ctx := workflow.NewContext(ctx, test.world)
+		run, err := workflow.GetRun[clientOutput](ctx, run.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := run.Reader(ctx, workflow.ReaderOptions{StartIndex: -count + 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gets.Store(0)
+		pages.Store(0)
+		next := 1
+		for value, err := range workflow.Values[int](reader) {
+			if err != nil || value != next {
+				t.Fatalf("%T: value = %d err=%v, want %d", test.world, value, err, next)
+			}
+			next++
+		}
+		if _, err := reader.Next(); err != io.EOF || next != count {
+			t.Fatalf("%T: read up to %d, then err=%v", test.world, next, err)
+		}
+		if gets.Load() != test.gets || pages.Load() != test.pages {
+			t.Fatalf("%T: %d reads and %d pages, want %d and %d", test.world, gets.Load(), pages.Load(), test.gets, test.pages)
+		}
+	}
+}
+
 func TestARemoteWorldReturnsWorldErrors(t *testing.T) {
 	world := testsupport.New(t, nil)
 	defer world.Close()

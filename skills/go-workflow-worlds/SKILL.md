@@ -28,7 +28,8 @@ Declare only what the World does: each is off when unset. A World creates
 runs at `worlds.MintedSpecVersion(capabilities)`. A World with
 deployment affinity can implement `worlds.LatestDeployments` so runs started
 with `workflow.LatestDeployment` start on its newest deployment, and
-`worlds.StreamWriteSessionCreator` to hold a connection for each stream writer.
+`worlds.StreamWriteSessionCreator` to hold a connection for each stream writer, or
+`worlds.StreamGetter` for each stream reader.
 A World that declares `LockTicks` implements `worlds.Locks`. Unsupported
 attribute writes are successful no-ops; unsupported analytics returns nil.
 

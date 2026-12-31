@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -174,11 +175,22 @@ func TestServerStreams(t *testing.T) {
 		written <- err
 	}()
 	for _, start := range []int{0, 2} {
-		// A page's cursor goes on after it while the stream is open.
-		var read, want []string
+		var got, read, want []string
 		for index := start; index < 5; index++ {
 			want = append(want, fmt.Sprint(index))
 		}
+		live, err := world.StreamsGet(ctx, worlds.StreamsGetInput{RunID: runID, Name: name, StartIndex: start})
+		for err == nil {
+			var chunks []worlds.StreamChunk
+			chunks, err = live.Next()
+			for _, chunk := range chunks {
+				got = append(got, string(chunk.Data))
+			}
+		}
+		if err != io.EOF || !slices.Equal(got, want) {
+			t.Fatalf("read over one response from %d = %q err=%v, want %q", start, got, err, want)
+		}
+		// A page's cursor goes on after it while the stream is open.
 		input := worlds.StreamsGetChunksInput{RunID: runID, Name: name, StartIndex: start, Wait: time.Second}
 		for {
 			page, err := world.StreamsGetChunks(ctx, input)
