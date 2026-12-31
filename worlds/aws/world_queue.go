@@ -123,9 +123,8 @@ func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([
 // claimKey claims an idempotency key of runID for message id with a DEDUPE#
 // item that lasts worlds.MinDeduplicationWindow. It returns the ID of the
 // message that holds the key instead, when that message still lives, once it
-// is sent. A claim
-// whose window has passed, or whose message was acknowledged or never
-// published, is taken over.
+// is sent. A claim whose window has passed, or whose message was acknowledged
+// or failed to send, is taken over.
 func (w *World) claimKey(ctx context.Context, runID worlds.RunID, key, id string, now time.Time) (string, error) {
 	until := now.Add(worlds.MinDeduplicationWindow)
 	item := merge(dedupeKey(runID, key), map[string]ddb.AttributeValue{
