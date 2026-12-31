@@ -92,6 +92,9 @@ func (w *World) RunsList(ctx context.Context, input worlds.RunsListInput) (world
 }
 
 func (w *World) RunsWaitForTerminalStatus(ctx context.Context, input worlds.RunsWaitForTerminalStatusInput) (worlds.Run, error) {
+	if err := checkID("run ID", string(input.RunID)); err != nil {
+		return worlds.Run{}, err
+	}
 	// Sleep on this process's commits, polling for other processes'.
 	deadline := time.Now().Add(input.Timeout)
 	timer := time.NewTimer(input.Timeout)
@@ -101,9 +104,16 @@ func (w *World) RunsWaitForTerminalStatus(ctx context.Context, input worlds.Runs
 		if err != nil {
 			return worlds.Run{}, err
 		}
-		run, err := w.RunsGet(ctx, worlds.RunsGetInput{RunID: input.RunID, ResolveData: input.ResolveData})
-		if err != nil || run.Status.Terminal() || !time.Now().Before(deadline) {
-			return run, err
+		var status worlds.Status
+		if err := w.read(ctx, func(s *store) error {
+			var err error
+			status, err = s.getRunStatus(input.RunID)
+			return err
+		}); err != nil {
+			return worlds.Run{}, err
+		}
+		if status.Terminal() || !time.Now().Before(deadline) {
+			return w.RunsGet(ctx, worlds.RunsGetInput{RunID: input.RunID, ResolveData: input.ResolveData})
 		}
 		if err := w.waitChange(ctx, mark, timer.C); err != nil {
 			return worlds.Run{}, err
@@ -238,7 +248,7 @@ func (w *World) EventsList(ctx context.Context, input worlds.EventsListInput) (w
 	err := w.read(ctx, func(s *store) error {
 		// A run's events are read whatever its tag, and a missing run has
 		// none.
-		run, err := s.getRunAnyTag(input.RunID)
+		eventCount, seqInBand, err := s.getRunCounters(input.RunID)
 		if errors.Is(err, worlds.ErrRunNotFound) {
 			page = worlds.EventsListResponse{PaginatedResponse: worlds.PaginatedResponse[worlds.Event]{Data: []worlds.Event{}}, Snapshot: worlds.EventLogSnapshot{SeqInBand: 1}}
 			return nil
@@ -251,7 +261,7 @@ func (w *World) EventsList(ctx context.Context, input worlds.EventsListInput) (w
 			return err
 		}
 		// The run's row holds both counters, read in the page's snapshot.
-		page = worlds.EventsListResponse{PaginatedResponse: eventsPage(worlds.ResolveEvents(events, input.ResolveData), hasMore), Snapshot: worlds.EventLogSnapshot{Seq: run.EventCount, SeqInBand: run.SeqInBand}, MaxEvents: new(worlds.MaxEventsPerRun())}
+		page = worlds.EventsListResponse{PaginatedResponse: eventsPage(worlds.ResolveEvents(events, input.ResolveData), hasMore), Snapshot: worlds.EventLogSnapshot{Seq: eventCount, SeqInBand: seqInBand}, MaxEvents: new(worlds.MaxEventsPerRun())}
 		return nil
 	})
 	return page, err

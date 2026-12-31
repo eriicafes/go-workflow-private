@@ -178,3 +178,101 @@ func jsonView(t *testing.T, data []byte) string {
 	}
 	return string(text)
 }
+
+// TestStepEventsLeaveTheRunDocument checks the events of a step move only
+// the counters of their run's row, as the Workflow SDK writes them, and that
+// the document a run's own event writes is the same after them.
+func TestStepEventsLeaveTheRunDocument(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	world := storageWorld(t, Config{})
+	runID := worlds.NewRunID()
+	create := worlds.EventsCreateRunInput{RunID: runID, WorkflowName: "storage", Input: []byte("input <&> bytes"), Attributes: map[string]string{"b": "2", "a": "1"}}
+	if _, err := world.EventsCreateRun(ctx, create); err != nil {
+		t.Fatal(err)
+	}
+	appendEvent(t, world, runID, worlds.EventTypeRunStarted, "", nil)
+	const query = "SELECT doc FROM runs WHERE run_id = ?"
+	stored := scalar[string](t, world, query, string(runID))
+	run, err := decodeRun([]byte(stored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewritten, err := encodeRun(run); err != nil || string(rewritten) != stored {
+		t.Fatalf("the run's document is written again as %s, want %s (%v)", rewritten, stored, err)
+	}
+
+	// A field the World does not know shows whether the document is written.
+	marked := strings.TrimSuffix(stored, "}") + `,"marker":true}`
+	if err := world.write(ctx, func(s *store) error {
+		return s.exec("UPDATE runs SET doc = ? WHERE run_id = ?", marked, string(runID))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An in-band event moves the run's in-band count, and the others only its
+	// event count.
+	before := seqInBand(t, world, runID)
+	created := worlds.EventsCreateInput{RunID: runID, Event: worlds.EventsCreateRequest{EventType: worlds.EventTypeStepCreated, CorrelationID: "step", Data: marshalData(protocol.StepCreatedData{StepName: "s"})}, InBand: true, ExpectedSeqInBand: &before}
+	if _, err := world.EventsCreate(ctx, created); err != nil {
+		t.Fatal(err)
+	}
+	appendEvent(t, world, runID, worlds.EventTypeStepStarted, "step", nil)
+	appendEvent(t, world, runID, worlds.EventTypeStepCompleted, "step", nil)
+	if doc := scalar[string](t, world, query, string(runID)); doc != marked {
+		t.Fatalf("after a step's events the run's document is %s, want %s", doc, marked)
+	}
+	events, err := world.EventsList(ctx, worlds.EventsListInput{RunID: runID})
+	if err != nil || len(events.Data) != 5 || events.Snapshot.Seq != 5 || events.Snapshot.SeqInBand != before+1 {
+		t.Fatalf("events = %d snapshot = %+v err = %v, want 5 events, one of them in band", len(events.Data), events.Snapshot, err)
+	}
+
+	appendEvent(t, world, runID, worlds.EventTypeRunCompleted, "", nil)
+	if doc := scalar[string](t, world, query, string(runID)); strings.Contains(doc, "marker") || !strings.Contains(doc, `"status":"completed"`) {
+		t.Fatalf("a finished run's document is %s", doc)
+	}
+}
+
+// TestReadsOfARunsColumns checks a wait for a run's end and a page of its
+// events read the run's columns, not its document.
+func TestReadsOfARunsColumns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	world := storageWorld(t, Config{})
+	runID := startedRun(t, world)
+	setRun := func(status worlds.Status, doc string) {
+		if err := world.write(ctx, func(s *store) error {
+			return s.exec("UPDATE runs SET status = ?, doc = ? WHERE run_id = ?", string(status), doc, string(runID))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc := scalar[string](t, world, "SELECT doc FROM runs WHERE run_id = ?", string(runID))
+	setRun(worlds.StatusRunning, "unreadable")
+	if page, err := world.EventsList(ctx, worlds.EventsListInput{RunID: runID}); err != nil || page.Snapshot.Seq != 2 {
+		t.Fatalf("snapshot = %+v err = %v", page.Snapshot, err)
+	}
+	type result struct {
+		run worlds.Run
+		err error
+	}
+	ended := make(chan result, 1)
+	go func() {
+		run, err := world.RunsWaitForTerminalStatus(ctx, worlds.RunsWaitForTerminalStatusInput{RunID: runID, Timeout: 30 * time.Second})
+		ended <- result{run, err}
+	}()
+	select {
+	case got := <-ended:
+		t.Fatalf("the wait ended with %+v, %v", got.run, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	setRun(worlds.StatusCompleted, strings.Replace(doc, `"status":"running"`, `"status":"completed"`, 1))
+	if got := <-ended; got.err != nil || got.run.Status != worlds.StatusCompleted {
+		t.Fatalf("the wait ended with %+v, %v", got.run, got.err)
+	}
+	for _, missing := range []worlds.RunID{"wrun_missing", "../unsafe"} {
+		_, want := world.RunsGet(ctx, worlds.RunsGetInput{RunID: missing})
+		if _, err := world.RunsWaitForTerminalStatus(ctx, worlds.RunsWaitForTerminalStatusInput{RunID: missing}); err == nil || err.Error() != want.Error() {
+			t.Errorf("a wait for run %q = %v, want %v", missing, err, want)
+		}
+	}
+}

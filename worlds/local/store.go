@@ -77,6 +77,10 @@ func (s *store) readRecord(read protocol.RulesRead) (protocol.RulesRecord, error
 		if err != nil {
 			return none, err
 		}
+		if s.runs == nil {
+			s.runs = map[worlds.RunID]worlds.Run{}
+		}
+		s.runs[record.RunID] = record.Run
 		// The World has no time-based retention: a run's ExpiredAt is set
 		// only by the write that purges its data.
 		return protocol.RulesRecord{Run: &protocol.RulesRecordRun{Record: protocol.RunRecord{Run: runtime.FromRun(record.Run), EventCount: uint64(record.EventCount), SeqInBand: uint64(record.SeqInBand), DataPurged: record.ExpiredAt != nil}}}, nil
