@@ -224,6 +224,8 @@ type World struct {
 	// delivered are the idempotency keys the World delivered.
 	delivered deliveredKeys
 	notifier  *notifier
+	// places are where the World's latest walks of streams came to.
+	places streamPlaces
 	// liveFeeds counts the event feeds subscribed to.
 	liveFeeds atomic.Int64
 	// announcing tracks the notifications sent after commits, which Close
