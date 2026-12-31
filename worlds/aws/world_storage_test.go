@@ -3,10 +3,13 @@ package awsworld
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddb "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/eriicafes/go-workflow/worlds"
 	"github.com/eriicafes/workflow-sdk-native/go/protocol"
@@ -56,6 +59,122 @@ func TestSortedPage(t *testing.T) {
 	next, err := sortedPage(append([]string(nil), values...), identity, worlds.PaginationOptions{Cursor: desc.Cursor, SortOrder: worlds.SortOrderDescending})
 	if err != nil || len(next.Data) != 3 || next.Data[0] != "c" || next.HasMore {
 		t.Fatalf("descending rest = %#v err=%v", next, err)
+	}
+}
+
+// A page read through an index holds the next Limit matches in order, its
+// HasMore says whether another match follows, and its cursor resumes after its
+// last one, whatever the filters let through and wherever DynamoDB ends a page.
+func TestIndexPagesHoldTheNextMatches(t *testing.T) {
+	ctx := context.Background()
+	statuses := []worlds.Status{worlds.StatusCompleted, worlds.StatusFailed, worlds.StatusRunning}
+	for seed := range uint64(2000) {
+		random := rand.New(rand.NewPCG(seed, 1))
+		table := &indexTable{pageRows: 1 + random.IntN(400)}
+		world := testWorld(t, table, &fakeSQS{}, nil)
+		query := runsIndex("", nil)
+		if random.IntN(4) > 0 {
+			query.status = statuses[:1+random.IntN(2)]
+		}
+		var match func(map[string]ddb.AttributeValue) bool
+		if random.IntN(3) == 0 {
+			match = func(item map[string]ddb.AttributeValue) bool { return read(item, "match") == "yes" }
+		}
+		pagination := worlds.PaginationOptions{Limit: random.IntN(60), SortOrder: worlds.SortOrderAscending}
+		if random.IntN(2) == 0 {
+			pagination.SortOrder = worlds.SortOrderDescending
+		}
+		statusRate, matchRate := random.Float64(), random.Float64()
+		var want []string
+		for index := range random.IntN(600) {
+			id := fmt.Sprintf("wrun_%04d", index)
+			indexed, current, matches := worlds.StatusRunning, worlds.StatusRunning, "no"
+			if random.Float64() < statusRate*statusRate {
+				indexed = statuses[random.IntN(3)]
+			}
+			if current = indexed; random.IntN(20) == 0 {
+				// The index lags behind the table.
+				current = statuses[random.IntN(3)]
+			}
+			if random.Float64() < matchRate*matchRate {
+				matches = "yes"
+			}
+			deleted := random.IntN(30) == 0
+			table.add(id, indexed, current, matches, deleted)
+			if !deleted && (query.status == nil || slices.Contains(query.status, indexed) && slices.Contains(query.status, current)) && (match == nil || matches == "yes") {
+				want = append(want, id)
+			}
+		}
+		if pagination.SortOrder == worlds.SortOrderDescending {
+			slices.Reverse(want)
+		}
+		for {
+			items, cursor, more, err := world.indexPage(ctx, query, pagination, match)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, item := range items {
+				got = append(got, read(item, "runId"))
+			}
+			count := len(want)
+			if pagination.Limit > 0 {
+				count = min(count, pagination.Limit)
+			}
+			if !slices.Equal(got, want[:count]) || more != (len(want) > count) || (cursor != "") != more {
+				t.Fatalf("seed %d: page = %v, more = %v, cursor = %q; want %v of %v", seed, got, more, cursor, want[:count], want)
+			}
+			if want = want[count:]; !more {
+				break
+			}
+			pagination.Cursor = cursor
+		}
+	}
+}
+
+// A filter that matches few runs reads the index in few requests. One that
+// matches often reads no more index rows and table items than the page needs.
+func TestIndexPagesReadWhatTheirFiltersNeed(t *testing.T) {
+	const runs = 20_000
+	for _, test := range []struct {
+		name                           string
+		every, limit                   int
+		attribute                      bool
+		stale                          int
+		maxRequests, maxRows, maxItems int
+	}{
+		{"every run matches", 1, 20, false, 0, 2, 21, 21},
+		{"one of two matches", 2, 20, false, 0, 6, 63, 21},
+		{"one of ten matches", 10, 20, false, 0, 12, 420, 21},
+		{"few match", 4000, 20, false, 0, 16, runs, 5},
+		{"one of ten matches by attribute", 10, 20, true, 0, 12, 420, 420},
+		{"a large page", 3, 1000, false, 0, 16, 5000, 1001},
+		{"runs the index still lists as matching", 1, 20, false, 1000, 30, 2000, 2000},
+	} {
+		table := &indexTable{pageRows: 7000}
+		for index := range runs {
+			status, matches := worlds.StatusCompleted, "no"
+			if index%test.every == test.every-1 {
+				status, matches = worlds.StatusFailed, "yes"
+			}
+			current := status
+			if index < test.stale {
+				status, current = worlds.StatusFailed, worlds.StatusCompleted
+			}
+			table.add(fmt.Sprintf("wrun_%05d", index), status, current, matches, false)
+		}
+		query, match := runsIndex("", []worlds.Status{worlds.StatusFailed}), (func(map[string]ddb.AttributeValue) bool)(nil)
+		if test.attribute {
+			query, match = runsIndex("", nil), func(item map[string]ddb.AttributeValue) bool { return read(item, "match") == "yes" }
+		}
+		world := testWorld(t, table, &fakeSQS{}, nil)
+		items, _, more, err := world.indexPage(context.Background(), query, worlds.PaginationOptions{Limit: test.limit}, match)
+		if want := min(test.limit, runs/test.every); err != nil || len(items) != want || more != (runs/test.every > want) {
+			t.Fatalf("%s: %d items, more = %v, err = %v", test.name, len(items), more, err)
+		}
+		if table.requests > test.maxRequests || table.rows > test.maxRows || table.items > test.maxItems {
+			t.Errorf("%s: %d requests, %d rows, %d items; want at most %d, %d and %d", test.name, table.requests, table.rows, table.items, test.maxRequests, test.maxRows, test.maxItems)
+		}
 	}
 }
 
@@ -210,4 +329,87 @@ func TestRunsGetManyReadsInBatches(t *testing.T) {
 	if runs, err := world.RunsGetMany(ctx, worlds.RunsGetManyInput{RunIDs: ids[:2], ResolveData: worlds.ResolveDataNone}); err != nil || runs[1].Input != nil || dynamo.batchCalls != 5 {
 		t.Fatalf("unresolved runs = %+v err=%v batch reads = %d", runs, err, dynamo.batchCalls)
 	}
+}
+
+// indexTable is a table of runs in creation order, read through the list
+// index. The index holds each run's indexed status, and the table its current
+// item.
+type indexTable struct {
+	dynamoAPI
+	index   []map[string]ddb.AttributeValue
+	current map[string]map[string]ddb.AttributeValue
+	// pageRows is the most rows a Query reads, as DynamoDB's 1 MB limit
+	// bounds them.
+	pageRows int
+	// requests counts the requests made, rows the index rows read and items
+	// the items read from the table.
+	requests, rows, items int
+}
+
+func (t *indexTable) add(id string, indexed, current worlds.Status, match string, deleted bool) {
+	row := merge(runKey(id), map[string]ddb.AttributeValue{"list_pk": avs("RUNS"), "list_sk": avs(id), "status": avs(string(indexed))})
+	t.index = append(t.index, row)
+	if deleted {
+		return
+	}
+	if t.current == nil {
+		t.current = map[string]map[string]ddb.AttributeValue{}
+	}
+	t.current[itemID(row)] = merge(row, map[string]ddb.AttributeValue{"runId": avs(id), "status": avs(string(current)), "match": avs(match)})
+}
+
+// Query reads rows from after its start key up to its Limit, and then applies
+// the status filter. It answers with the last row it read unless it found the
+// end of the index.
+func (t *indexTable) Query(_ context.Context, input *dynamodb.QueryInput, _ ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	t.requests++
+	step, next := 1, 0
+	if !*input.ScanIndexForward {
+		step, next = -1, len(t.index)-1
+	}
+	if input.ExclusiveStartKey != nil {
+		position, _ := slices.BinarySearchFunc(t.index, read(input.ExclusiveStartKey, "list_sk"), func(row map[string]ddb.AttributeValue, id string) int {
+			return strings.Compare(read(row, "list_sk"), id)
+		})
+		next = position + step
+	}
+	limit := t.pageRows
+	if input.Limit != nil {
+		limit = min(limit, int(*input.Limit))
+	}
+	output := &dynamodb.QueryOutput{}
+	for ; next >= 0 && next < len(t.index); next += step {
+		row := t.index[next]
+		output.ScannedCount++
+		wanted := input.FilterExpression == nil
+		for name, value := range input.ExpressionAttributeValues {
+			wanted = wanted || strings.HasPrefix(name, ":status") && read(row, "status") == value.(*ddb.AttributeValueMemberS).Value
+		}
+		if wanted {
+			output.Items = append(output.Items, row)
+		}
+		if int(output.ScannedCount) == limit {
+			output.LastEvaluatedKey = row
+			break
+		}
+	}
+	t.rows += int(output.ScannedCount)
+	return output, nil
+}
+
+func (t *indexTable) BatchGetItem(_ context.Context, input *dynamodb.BatchGetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.BatchGetItemOutput, error) {
+	t.requests++
+	output := &dynamodb.BatchGetItemOutput{Responses: map[string][]map[string]ddb.AttributeValue{}}
+	for table, request := range input.RequestItems {
+		if len(request.Keys) == 0 || len(request.Keys) > maxBatchGet {
+			return nil, fmt.Errorf("fake: %d keys", len(request.Keys))
+		}
+		t.items += len(request.Keys)
+		for _, key := range request.Keys {
+			if item := t.current[itemID(key)]; item != nil {
+				output.Responses[table] = append(output.Responses[table], item)
+			}
+		}
+	}
+	return output, nil
 }

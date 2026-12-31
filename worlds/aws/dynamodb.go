@@ -33,6 +33,11 @@ const (
 	maxTransactItems = 100
 	// maxTransactBytes is DynamoDB's TransactWriteItems size limit.
 	maxTransactBytes = 4 << 20
+	// maxBatchGet is DynamoDB's BatchGetItem request limit.
+	maxBatchGet = 100
+	// maxIndexRows is more rows of an index than one Query reads before its
+	// 1 MB limit ends it.
+	maxIndexRows = 10_000
 )
 
 var placeholderPattern = regexp.MustCompile(`[#:][A-Za-z0-9_]+`)
@@ -106,7 +111,7 @@ func (w *World) items(ctx context.Context, keys ...map[string]ddb.AttributeValue
 	}
 	keys = unique
 	for len(keys) > 0 {
-		count := min(len(keys), 100)
+		count := min(len(keys), maxBatchGet)
 		request := map[string]ddb.KeysAndAttributes{
 			w.config.TableName: {Keys: keys[:count], ConsistentRead: awsv2.Bool(true)},
 		}
