@@ -22,13 +22,16 @@ const (
 	channelEvents  = "workflow_run_events"
 )
 
+// notifySQL sends the payloads $2 on the channels $1.
+const notifySQL = `SELECT pg_notify(n.channel, n.payload) FROM unnest($1::text[], $2::text[]) AS n(channel, payload)`
+
 var listenChannels = []string{graphile.Channel, channelRuns, channelStreams, channelEvents}
 
 // announce sends a committed transaction's notifications. They are best
 // effort: a waiter that misses one finds the change on its next poll, so a
-// failure is ignored. The write returns once a run's end or a stream chunk is
-// announced, and does not wait for the other channels. Notifications sent
-// together share one statement.
+// failure is ignored. The write returns once a run's end is announced,
+// and does not wait for the other channels. Notifications sent together share
+// one statement.
 func (w *World) announce(ctx context.Context, pending []notification) {
 	if len(pending) == 0 {
 		return
@@ -37,12 +40,12 @@ func (w *World) announce(ctx context.Context, pending []notification) {
 	await := false
 	for i, n := range pending {
 		channels[i], payloads[i] = n.channel, n.payload
-		await = await || n.channel == channelRuns || n.channel == channelStreams
+		await = await || n.channel == channelRuns
 	}
 	send := func(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		_, _ = w.pool.Exec(ctx, `SELECT pg_notify(n.channel, n.payload) FROM unnest($1::text[], $2::text[]) AS n(channel, payload)`, channels, payloads)
+		_, _ = w.pool.Exec(ctx, notifySQL, channels, payloads)
 	}
 	if await {
 		// The write has committed, so its caller's cancellation does not

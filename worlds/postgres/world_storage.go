@@ -269,12 +269,10 @@ func (w *World) HooksList(ctx context.Context, input worlds.HooksListInput) (wor
 	return keysetPage(hooks, input.Pagination.Limit, func(hook worlds.Hook) string { return string(hook.HookID) }), nil
 }
 
-// inTx runs fn in a transaction and retries serialization failures,
-// deadlocks and lost races on a unique index, which Postgres may raise
-// between concurrent writers.
-// The notifications fn queues with notify are sent once it commits.
+// inTx runs fn in a transaction, which it retries as retryTx does. The
+// notifications fn queues with notify are sent once it commits.
 func (w *World) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	for attempt := 1; ; attempt++ {
+	return retryTx(ctx, func() error {
 		var tx *notifyingTx
 		err := pgx.BeginFunc(ctx, w.pool, func(inner pgx.Tx) error {
 			tx = &notifyingTx{Tx: inner}
@@ -283,6 +281,16 @@ func (w *World) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 		if err == nil {
 			w.announce(ctx, tx.pending)
 		}
+		return err
+	})
+}
+
+// retryTx calls run, which runs a transaction, again on serialization
+// failures, deadlocks and lost races on a unique index, which Postgres may
+// raise between concurrent writers.
+func retryTx(ctx context.Context, run func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := run()
 		if err == nil || attempt == txAttempts || !retryable(err) {
 			return err
 		}

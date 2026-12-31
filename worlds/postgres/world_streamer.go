@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/eriicafes/go-workflow/worlds"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -63,97 +66,31 @@ func (w *World) writeStream(ctx context.Context, input worlds.StreamsCreateWrite
 		return false, nil
 	}
 	duplicate := false
-	err := w.inTx(ctx, func(tx pgx.Tx) error {
+	err := w.appendStream(ctx, input, func(head streamHead) streamAppend {
 		duplicate = false
-		// The run's row lock orders the write against a purge of its data,
-		// and a deleted run's streams take no more data.
-		expired, swept, err := w.streamRun(ctx, tx, input.RunID)
-		if err != nil || swept {
-			return err
-		}
-		last, closed, err := w.lockStream(ctx, tx, input.Name)
-		if err != nil {
-			return err
-		}
-		if closed {
-			// A closed stream takes no more data: the write is dropped.
-			return nil
-		}
-		if expired {
+		if head.expired {
 			// A deleted run's new stream is closed as it is first written.
-			id := chunkIDs(last, 1)[0]
-			if _, err := tx.Exec(ctx, w.q(`INSERT INTO workflow.workflow_stream_chunks (id, stream_id, run_id, data, eof) VALUES ($1, $2, $3, '', true)`), id, input.Name, input.RunID); err != nil {
-				return err
-			}
-			return notifyChunk(tx, input.Name, id)
+			return streamAppend{close: true}
 		}
-		fresh := chunks
-		if input.WriterID != "" {
-			stored, err := w.storedBy(ctx, tx, input.Name, input.WriterID)
-			if err != nil {
-				return err
-			}
-			skip := max(stored-chunkSeq, 0)
-			if skip >= len(chunks) {
-				duplicate = true
-				return nil
-			}
-			fresh = chunks[skip:]
-			if _, err := tx.Exec(ctx, w.q(`INSERT INTO workflow.workflow_stream_writers (stream_id, writer_id, run_id, stored) VALUES ($1, $2, $3, $4)
-				ON CONFLICT (stream_id, writer_id) DO UPDATE SET stored = excluded.stored`), input.Name, input.WriterID, input.RunID, chunkSeq+len(chunks)); err != nil {
-				return err
-			}
+		if input.WriterID == "" {
+			return streamAppend{chunks: chunks}
 		}
-		ids := chunkIDs(last, len(fresh))
-		values := make([][]byte, len(fresh))
-		for i, chunk := range fresh {
-			values[i] = chunk
-			if values[i] == nil {
-				values[i] = []byte{}
-			}
+		skip := max(head.stored-chunkSeq, 0)
+		if skip >= len(chunks) {
+			duplicate = true
+			return streamAppend{}
 		}
-		if _, err := tx.Exec(ctx, w.q(`INSERT INTO workflow.workflow_stream_chunks (id, stream_id, run_id, data, eof)
-			SELECT c.id, $1, $2, c.data, false FROM unnest($3::varchar[], $4::bytea[]) AS c(id, data)`), input.Name, input.RunID, ids, values); err != nil {
-			return err
-		}
-		// Each chunk is announced.
-		for _, id := range ids {
-			if err := notifyChunk(tx, input.Name, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		return streamAppend{chunks: chunks[skip:], stored: chunkSeq + len(chunks)}
 	})
 	return duplicate, err
-}
-
-// storedBy returns how many chunks a writer of a stream has stored.
-func (w *World) storedBy(ctx context.Context, tx pgx.Tx, name, writerID string) (int, error) {
-	var stored int
-	err := tx.QueryRow(ctx, w.q(`SELECT stored FROM workflow.workflow_stream_writers WHERE stream_id = $1 AND writer_id = $2`), name, writerID).Scan(&stored)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	return stored, err
 }
 
 func (w *World) StreamsClose(ctx context.Context, input worlds.StreamsCloseInput) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return w.inTx(ctx, func(tx pgx.Tx) error {
-		if _, swept, err := w.streamRun(ctx, tx, input.RunID); err != nil || swept {
-			return err
-		}
-		last, closed, err := w.lockStream(ctx, tx, input.Name)
-		if err != nil || closed {
-			return err
-		}
-		id := chunkIDs(last, 1)[0]
-		if _, err := tx.Exec(ctx, w.q(`INSERT INTO workflow.workflow_stream_chunks (id, stream_id, run_id, data, eof) VALUES ($1, $2, $3, '', true)`), id, input.Name, input.RunID); err != nil {
-			return err
-		}
-		return notifyChunk(tx, input.Name, id)
+	return w.appendStream(ctx, worlds.StreamsCreateWriteSessionInput{RunID: input.RunID, Name: input.Name}, func(streamHead) streamAppend {
+		return streamAppend{close: true}
 	})
 }
 
@@ -162,10 +99,12 @@ func (w *World) StreamsGetChunks(ctx context.Context, input worlds.StreamsGetChu
 	if err != nil {
 		return worlds.StreamChunksResponse{}, err
 	}
-	// A cursor that does not decode reads from the start.
+	// A cursor that does not decode reads from the start, which a negative
+	// StartIndex, not resolved beside a cursor, is before.
 	if value, err := strconv.Atoi(input.Cursor); input.Cursor != "" && err == nil && value >= 0 {
 		start = value
 	}
+	start = max(start, 0)
 	limit := input.Limit
 	if limit <= 0 {
 		limit = defaultChunkLimit
@@ -192,14 +131,19 @@ func (w *World) StreamsGetChunks(ctx context.Context, input worlds.StreamsGetChu
 }
 
 func (w *World) StreamsGetInfo(ctx context.Context, input worlds.StreamsGetInfoInput) (worlds.StreamInfoResponse, error) {
-	var info worlds.StreamInfoResponse
-	var count int64
-	err := w.pool.QueryRow(ctx, w.q(`SELECT count(*) FILTER (WHERE NOT eof), coalesce(bool_or(eof), false) FROM workflow.workflow_stream_chunks WHERE stream_id = $1`), input.Name).Scan(&count, &info.Done)
-	if err != nil {
-		return worlds.StreamInfoResponse{}, err
+	key := streamKey(input.Name)
+	for {
+		from := w.places.at(key, 0)
+		var tail streamTail
+		sql, args := streamTailSQL(input.Name, from.tail)
+		if err := tail.scan(w.pool.QueryRow(ctx, w.q(sql), args...), from.tail); err != nil {
+			return worlds.StreamInfoResponse{}, err
+		}
+		if !w.places.keep(key, from, tail) {
+			continue
+		}
+		return worlds.StreamInfoResponse{TailIndex: tail.chunks - 1, Done: tail.closed}, nil
 	}
-	info.TailIndex = int(count) - 1
-	return info, nil
 }
 
 func (w *World) StreamsList(ctx context.Context, input worlds.StreamsListInput) ([]string, error) {
@@ -214,77 +158,172 @@ func (w *World) StreamsList(ctx context.Context, input worlds.StreamsListInput) 
 	})
 }
 
-// streamRun takes the share lock of the row of the run runID, a stream
-// write's, and reports whether the run's data was deleted, and whether
-// Config.MetadataRetention deleted the run. A deleted run's streams take
-// nothing, not even a close, and the write is dropped, as the Workflow
-// SDK's world-postgres drops it. A write that waited for the run's
-// deletion finds no row, and the deletion's tombstone, read by a statement
-// of its own, which sees the deletion's commit.
-func (w *World) streamRun(ctx context.Context, tx pgx.Tx, runID worlds.RunID) (expired, swept bool, err error) {
-	err = tx.QueryRow(ctx, w.q(`SELECT expired_at IS NOT NULL FROM workflow.workflow_runs WHERE id = $1 FOR SHARE`), runID).Scan(&expired)
-	if errors.Is(err, pgx.ErrNoRows) {
-		swept, err = w.runSwept(ctx, tx, runID)
-	}
-	return expired, swept, err
+// appendStream appends what add returns for the stream's head to a stream,
+// unless it is closed: a closed stream takes no more data, and the write is
+// dropped. Every chunk is announced once the append commits.
+//
+// The append takes two round trips: one takes the locks and reads the head,
+// and one stores the rows, commits and announces them. Each statement sees
+// what committed before it began, so one that follows a lock sees what the
+// lock waited for.
+func (w *World) appendStream(ctx context.Context, input worlds.StreamsCreateWriteSessionInput, add func(streamHead) streamAppend) error {
+	return retryTx(ctx, func() error {
+		conn, err := w.pool.Acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Release()
+		committed, err := w.appendStreamTx(ctx, conn, input, add)
+		if !committed {
+			// A connection this fails on is not used again.
+			_, _ = conn.Exec(ctx, "rollback")
+		}
+		return err
+	})
 }
 
-// lockStream takes the stream's write lock and returns its last chunk ID and
-// whether it is closed.
-func (w *World) lockStream(ctx context.Context, tx pgx.Tx, name string) (string, bool, error) {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, w.schema+streamKey(name)); err != nil {
-		return "", false, err
+// appendStreamTx runs appendStream's transaction on conn, and reports whether
+// it committed.
+func (w *World) appendStreamTx(ctx context.Context, conn *pgxpool.Conn, input worlds.StreamsCreateWriteSessionInput, add func(streamHead) streamAppend) (bool, error) {
+	head, err := w.lockStream(ctx, conn, input)
+	if err != nil || head.swept || head.closed {
+		return false, err
 	}
-	var last *string
-	var closed bool
-	err := tx.QueryRow(ctx, w.q(`SELECT max(id), coalesce(bool_or(eof), false) FROM workflow.workflow_stream_chunks WHERE stream_id = $1`), name).Scan(&last, &closed)
-	if err != nil || last == nil {
-		return "", closed, err
+	rows := add(head)
+	batch := &pgx.Batch{}
+	var ids []string
+	switch {
+	case rows.close:
+		ids = chunkIDs(head.last, 1)
+		batch.Queue(w.q(`INSERT INTO workflow.workflow_stream_chunks (id, stream_id, run_id, data, eof) VALUES ($1, $2, $3, '', true)`), ids[0], input.Name, input.RunID)
+	case len(rows.chunks) > 0:
+		if input.WriterID != "" {
+			batch.Queue(w.q(`INSERT INTO workflow.workflow_stream_writers (stream_id, writer_id, run_id, stored) VALUES ($1, $2, $3, $4)
+				ON CONFLICT (stream_id, writer_id) DO UPDATE SET stored = excluded.stored`), input.Name, input.WriterID, input.RunID, rows.stored)
+		}
+		ids = chunkIDs(head.last, len(rows.chunks))
+		values := make([][]byte, len(rows.chunks))
+		for i, chunk := range rows.chunks {
+			values[i] = chunk
+			if values[i] == nil {
+				values[i] = []byte{}
+			}
+		}
+		batch.Queue(w.q(`INSERT INTO workflow.workflow_stream_chunks (id, stream_id, run_id, data, eof)
+			SELECT c.id, $1, $2, c.data, false FROM unnest($3::varchar[], $4::bytea[]) AS c(id, data)`), input.Name, input.RunID, ids, values)
+	default:
+		return false, nil
 	}
-	return *last, closed, nil
-}
-
-// readChunks reads the stream's state and chunks in one transaction, so the
-// page is consistent with Done.
-func (w *World) readChunks(ctx context.Context, name string, start, limit int) (worlds.StreamChunksResponse, bool, error) {
-	var result worlds.StreamChunksResponse
-	available := false
-	err := pgx.BeginTxFunc(ctx, w.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var closed bool
-		var count int64
-		err := tx.QueryRow(ctx, w.q(`SELECT coalesce(bool_or(eof), false), count(*) FILTER (WHERE NOT eof) FROM workflow.workflow_stream_chunks WHERE stream_id = $1`), name).Scan(&closed, &count)
-		if err != nil {
-			return err
-		}
-		total := int(count)
-		result = worlds.StreamChunksResponse{Data: []worlds.StreamChunk{}, Done: closed, RetryAfter: streamRetryAfter, Cursor: strconv.Itoa(start)}
-		if start >= total {
-			return nil
-		}
-		end := min(start+limit, total)
-		// A chunk of a run Config.MetadataRetention deleted reads as empty,
-		// should one have outlived the deletion.
-		rows, err := tx.Query(ctx, w.q(`SELECT CASE WHEN EXISTS (SELECT 1 FROM workflow.workflow_swept_runs t WHERE t.run_id = c.run_id) THEN ''::bytea ELSE c.data END
-			FROM workflow.workflow_stream_chunks c WHERE c.stream_id = $1 AND NOT c.eof ORDER BY c.id OFFSET $2 LIMIT $3`),
-			name, start, end-start)
-		if err != nil {
-			return err
-		}
-		index := start
-		chunks, err := collect(rows, func(row pgx.Row) (worlds.StreamChunk, error) {
-			chunk := worlds.StreamChunk{Index: index}
-			index++
-			err := row.Scan(&chunk.Data)
-			return chunk, err
-		})
-		if err != nil {
-			return err
-		}
-		result.Data, result.HasMore, result.Cursor = chunks, end < total, strconv.Itoa(end)
-		available = true
+	committed := false
+	batch.Queue("commit").Exec(func(pgconn.CommandTag) error {
+		committed = true
 		return nil
 	})
-	return result, available, err
+	// Sent after the commit, as announce sends a transaction's
+	// notifications, and as best effort.
+	channels, payloads := make([]string, len(ids)), make([]string, len(ids))
+	for i, id := range ids {
+		payload, err := json.Marshal(chunkNotification{StreamID: streamKey(input.Name), ChunkID: id})
+		if err != nil {
+			return false, err
+		}
+		channels[i], payloads[i] = channelStreams, string(payload)
+	}
+	batch.Queue(notifySQL, channels, payloads)
+	if err := conn.SendBatch(ctx, batch).Close(); err != nil && !committed {
+		return false, err
+	}
+	return true, nil
+}
+
+// lockStream begins a transaction on conn, takes the locks of a write to a
+// stream, and returns the stream's head.
+//
+// The share lock of the run's row orders the write against a purge of its
+// data. A deleted run's streams take nothing, not even a close, and the write
+// is dropped, as the Workflow SDK's world-postgres drops it. A write that
+// waited for the run's deletion finds no row, and the deletion's tombstone,
+// read by a statement of its own, which sees the deletion's commit.
+func (w *World) lockStream(ctx context.Context, conn *pgxpool.Conn, input worlds.StreamsCreateWriteSessionInput) (streamHead, error) {
+	key := streamKey(input.Name)
+	from := w.places.at(key, 0)
+	var head streamHead
+	found := false
+	batch := &pgx.Batch{}
+	batch.Queue("begin")
+	batch.Queue(w.q(`SELECT expired_at IS NOT NULL FROM workflow.workflow_runs WHERE id = $1 FOR SHARE`), input.RunID).QueryRow(func(row pgx.Row) (err error) {
+		found, err = scanOptional(row, &head.expired)
+		return err
+	})
+	batch.Queue(w.q(`SELECT EXISTS (SELECT 1 FROM workflow.workflow_swept_runs WHERE run_id = $1)`), input.RunID).QueryRow(func(row pgx.Row) error {
+		err := row.Scan(&head.swept)
+		head.swept = head.swept && !found
+		return err
+	})
+	batch.Queue(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, w.schema+key)
+	sql, args := streamTailSQL(input.Name, from.tail)
+	batch.Queue(w.q(sql), args...).QueryRow(func(row pgx.Row) error { return head.scan(row, from.tail) })
+	if input.WriterID != "" {
+		batch.Queue(w.q(`SELECT stored FROM workflow.workflow_stream_writers WHERE stream_id = $1 AND writer_id = $2`), input.Name, input.WriterID).QueryRow(func(row pgx.Row) error {
+			_, err := scanOptional(row, &head.stored)
+			return err
+		})
+	}
+	if err := conn.SendBatch(ctx, batch).Close(); err != nil {
+		return streamHead{}, err
+	}
+	for !w.places.keep(key, from, head.streamTail) {
+		from = w.places.at(key, 0)
+		sql, args := streamTailSQL(input.Name, from.tail)
+		if err := head.scan(conn.QueryRow(ctx, w.q(sql), args...), from.tail); err != nil {
+			return streamHead{}, err
+		}
+	}
+	return head, nil
+}
+
+// readChunks reads the page of at most limit chunks from start, in one
+// statement, so the page is consistent with Done.
+func (w *World) readChunks(ctx context.Context, name string, start, limit int) (worlds.StreamChunksResponse, bool, error) {
+	key := streamKey(name)
+	for {
+		from := w.places.at(key, start)
+		sql, args := streamPageSQL(name, from, limit)
+		rows, err := w.pool.Query(ctx, w.q(sql), args...)
+		if err != nil {
+			return worlds.StreamChunksResponse{}, false, err
+		}
+		result := worlds.StreamChunksResponse{Data: []worlds.StreamChunk{}, RetryAfter: streamRetryAfter}
+		var tail streamTail
+		var before, last *string
+		var tailLast, beforeID, id *string
+		var data []byte
+		_, err = pgx.ForEachRow(rows, []any{&tail.known, &tail.chunks, &tail.closed, &tailLast, &beforeID, &id, &data}, func() error {
+			if tailLast != nil {
+				tail.last, before = *tailLast, beforeID
+			}
+			switch {
+			case id == nil:
+				// A page of no chunks has one row, without any.
+			case len(result.Data) == limit:
+				result.HasMore = true
+			default:
+				result.Data = append(result.Data, worlds.StreamChunk{Index: start + len(result.Data), Data: data})
+				last = id
+			}
+			return nil
+		})
+		if err != nil {
+			return worlds.StreamChunksResponse{}, false, err
+		}
+		tail.follow(from.tail)
+		end := start + len(result.Data)
+		if !w.places.keep(key, from, tail, streamPlace{start, before}, streamPlace{end, last}) {
+			continue
+		}
+		result.Done, result.Cursor = tail.closed, strconv.Itoa(end)
+		return result, len(result.Data) > 0, nil
+	}
 }
 
 // purgeStreams deletes the chunks of a run's streams, leaving each empty and
@@ -309,6 +348,63 @@ func (w *World) purgeStreams(ctx context.Context, tx pgx.Tx, runID worlds.RunID)
 		}
 	}
 	return nil
+}
+
+// streamHead is what an append finds.
+type streamHead struct {
+	streamTail
+	// expired reports that the run's data was deleted, and swept that
+	// Config.MetadataRetention deleted the run.
+	expired, swept bool
+	// stored is how many chunks the writer has stored.
+	stored int
+}
+
+// streamAppend is what an append stores: chunks, after which the writer has
+// stored so many, or the stream's end.
+type streamAppend struct {
+	chunks [][]byte
+	stored int
+	close  bool
+}
+
+// streamPageSQL returns the statement that reads a page of the stream and its
+// tail, from the place from. Its rows are the tail, the ID of the chunk before
+// the page, if there are that many, and a chunk of the page. Only the first
+// row has the two IDs. The chunk past limit has no data, and says there are
+// more. A chunk of a run Config.MetadataRetention deleted reads as empty,
+// should one have outlived the deletion.
+func streamPageSQL(name string, from streamStart, limit int) (string, []any) {
+	tail, args := streamTailSQL(name, from.tail)
+	args = append(args, from.id, int64(min(limit, math.MaxInt32)))
+	before := `SELECT $3::varchar AS id`
+	if from.skip > 0 {
+		args = append(args, from.skip-1)
+		before = `SELECT id FROM workflow.workflow_stream_chunks WHERE stream_id = $1 AND id > $3 AND NOT eof ORDER BY id OFFSET $5 LIMIT 1`
+	}
+	return `SELECT tail.known, tail.chunks, tail.closed, CASE WHEN page.number > 1 THEN NULL ELSE tail.last END,
+			CASE WHEN page.number > 1 THEN NULL ELSE before.id END, page.id, CASE
+			WHEN page.number > $4 THEN NULL
+			WHEN EXISTS (SELECT 1 FROM workflow.workflow_swept_runs t WHERE t.run_id = page.run_id) THEN ''::bytea
+			ELSE page.data END
+		FROM (` + tail + `) tail
+		LEFT JOIN (` + before + `) before ON true
+		LEFT JOIN LATERAL (SELECT id, run_id, data, row_number() OVER (ORDER BY id) AS number FROM workflow.workflow_stream_chunks
+			WHERE stream_id = $1 AND id > before.id AND NOT eof ORDER BY id LIMIT $4 + 1) page ON true
+		ORDER BY page.id`, args
+}
+
+// streamTailSQL returns the statement that reads what follows the tail from.
+// The walk of a whole stream is a statement of its own, so Postgres does not
+// plan one for both.
+func streamTailSQL(name string, from streamTail) (string, []any) {
+	known, after := `true`, ``
+	if from.last != "" {
+		known = `EXISTS (SELECT 1 FROM workflow.workflow_stream_chunks WHERE stream_id = $1 AND id = $2)`
+		after = ` AND id > $2`
+	}
+	return `SELECT ` + known + ` AS known, coalesce(max(id), $2::varchar) AS last, count(*) FILTER (WHERE NOT eof) AS chunks, coalesce(bool_or(eof), false) AS closed
+		FROM workflow.workflow_stream_chunks WHERE stream_id = $1` + after, []any{name, from.last}
 }
 
 // chunkIDs returns count new chunk IDs, each after the one before, the first
@@ -345,12 +441,12 @@ func streamKey(name string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// notifyChunk sends workflow_event_chunk for the stream's chunk.
-func notifyChunk(tx pgx.Tx, name, chunkID string) error {
-	payload, err := json.Marshal(chunkNotification{StreamID: streamKey(name), ChunkID: chunkID})
-	if err != nil {
-		return err
+// scanOptional scans the value of row, if there is one, and reports whether
+// there is.
+func scanOptional(row pgx.Row, value any) (bool, error) {
+	err := row.Scan(value)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	notify(tx, channelStreams, string(payload))
-	return nil
+	return err == nil, err
 }
