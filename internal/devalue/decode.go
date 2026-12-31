@@ -20,12 +20,15 @@ import (
 // decoder decodes nodes into Go values. A node that stands for one
 // object (an object or array of the payload, or a value the
 // native core handed over with a token) decodes into one Go value wherever
-// it recurs where the Go type is a pointer, map or slice, so values the
-// payload shares are shared.
+// it recurs where the Go type is a pointer, map or slice, or any, so values
+// the payload shares are shared. A node decoded into two Go types is two values.
 type decoder struct {
 	ctx        context.Context
 	identities *Identities
 	decoded    map[decodedKey]reflect.Value
+	// anys holds the values nodeAny returned, by their nodes' identities. It is
+	// nil when no node recurs in the payload.
+	anys map[any]any
 }
 
 // decodedKey is a node decoded into a Go type.
@@ -34,8 +37,13 @@ type decodedKey struct {
 	t    reflect.Type
 }
 
-func newDecoder(ctx context.Context) *decoder {
-	return &decoder{ctx: ctx, identities: identitiesOf(ctx), decoded: map[decodedKey]reflect.Value{}}
+// newDecoder returns a decoder. shares is whether a node may recur.
+func newDecoder(ctx context.Context, shares bool) *decoder {
+	d := &decoder{ctx: ctx, identities: identitiesOf(ctx), decoded: map[decodedKey]reflect.Value{}}
+	if shares {
+		d.anys = map[any]any{}
+	}
+	return d
 }
 
 func (d *decoder) writeNodeJSON(buffer *bytes.Buffer, node any) error {
@@ -136,8 +144,16 @@ func (d *decoder) decodeNode(node any, v reflect.Value) error {
 	return d.decodeValue(unwrap(node), v)
 }
 
-// nodeIdentity returns what makes node one object: a frozen
-// node or an object by its address, and a non-empty array by its items'.
+// typedItems is what makes a reduced type's node over an array, such as a
+// Map's, one object: the type, and the address of the array's items.
+type typedItems struct {
+	typ   string
+	first *any
+}
+
+// nodeIdentity returns what makes node one object: the address of a frozen
+// node or an object, that of a non-empty array's items, and for a reduced type
+// over such an array its typedItems.
 func nodeIdentity(node any) (any, bool) {
 	switch node := node.(type) {
 	case *frozen, *Object:
@@ -145,6 +161,10 @@ func nodeIdentity(node any) (any, bool) {
 	case []any:
 		if len(node) > 0 {
 			return &node[0], true
+		}
+	case Typed:
+		if items, ok := node.Value.([]any); ok && len(items) > 0 {
+			return typedItems{node.Type, &items[0]}, true
 		}
 	}
 	return nil, false
@@ -566,9 +586,30 @@ func (d *decoder) decodeMapKey(key string, v reflect.Value) error {
 
 // nodeAny returns node as the Go value an any holds: objects as
 // map[string]any, arrays as []any, numbers as float64, and the mapped
-// devalue types as their Go types.
+// devalue types as their Go types. A map or slice is one value wherever its
+// node recurs.
 func (d *decoder) nodeAny(node any) (any, error) {
-	switch value := unwrap(node).(type) {
+	node = unwrap(node)
+	if d.anys == nil {
+		return d.buildAny(node)
+	}
+	identity, ok := nodeIdentity(node)
+	if !ok {
+		return d.buildAny(node)
+	}
+	if value, ok := d.anys[identity]; ok {
+		return value, nil
+	}
+	value, err := d.buildAny(node)
+	if err == nil {
+		d.anys[identity] = value
+	}
+	return value, err
+}
+
+// buildAny builds nodeAny's value of node, which a frozen node does not wrap.
+func (d *decoder) buildAny(node any) (any, error) {
+	switch value := node.(type) {
 	case nil, Undefined:
 		return nil, nil
 	case bool, string:
