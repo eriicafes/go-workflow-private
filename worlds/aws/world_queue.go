@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
@@ -20,17 +22,134 @@ import (
 // another Queue of the same key.
 const maxKeyAttempts = 5
 
+// maxParallelSends bounds the messages a QueueBatch stores at once, and the
+// sends it makes at once. The native core sends as many messages in a batch.
+const maxParallelSends = 16
+
 // Queue sends a message to the World's SQS queue. A
 // message with an IdempotencyKey is stored once while it lives, for
 // worlds.MinDeduplicationWindow from its first send, and a repeat returns the
 // first message's ID.
 func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.QueueResult, error) {
-	// Store a QUEUE# record, claim the idempotency key for it, and publish its
-	// ID. When publishing fails the record and the claim are removed.
-	if err := ctx.Err(); err != nil {
-		return worlds.QueueResult{}, err
+	send, held, err := w.storeSend(ctx, input)
+	if err != nil || held != "" {
+		return worlds.QueueResult{MessageID: held}, err
 	}
-	queue := w.target()
+	if err := w.publishSend(ctx, send, input.Message); err != nil {
+		return worlds.QueueResult{}, w.withdrawSend(ctx, send, err)
+	}
+	return worlds.QueueResult{MessageID: send.id}, nil
+}
+
+// QueueBatch queues the items as Queue would each, storing up to
+// maxParallelSends at once and sending those due within 15 minutes in SQS
+// batches. An item that failed is reported in its result. An item with the
+// idempotency key of an earlier one is queued after the rest, so it returns
+// that one's ID only when that one was sent.
+func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([]worlds.QueueBatchResult, error) {
+	results := make([]worlds.QueueBatchResult, len(input.Items))
+	settle := func(index int, id string, err error) {
+		if err != nil {
+			results[index] = worlds.QueueBatchResult{Err: err, Retryable: worlds.IsRetryableWorldError(err)}
+			return
+		}
+		results[index] = worlds.QueueBatchResult{MessageID: id}
+	}
+	item := func(index int) worlds.QueueInput {
+		return worlds.QueueInput{QueueName: input.QueueName, Message: input.Items[index].Message, Opts: input.Items[index].Opts}
+	}
+
+	var firsts, repeats []int
+	keys := map[string]bool{}
+	for index, item := range input.Items {
+		if item.Opts.IdempotencyKey != "" {
+			key := itemID(dedupeKey(item.Message.RunID(), item.Opts.IdempotencyKey))
+			if keys[key] {
+				repeats = append(repeats, index)
+				continue
+			}
+			keys[key] = true
+		}
+		firsts = append(firsts, index)
+	}
+
+	sends := make([]storedSend, len(input.Items))
+	parallel(len(firsts), func(position int) {
+		index := firsts[position]
+		send, held, err := w.storeSend(ctx, item(index))
+		if err != nil || held != "" {
+			settle(index, held, err)
+			return
+		}
+		sends[index] = send
+	})
+	// sent settles the item of a stored send, which failed when err is set.
+	sent := func(index int, err error) {
+		if err != nil {
+			err = w.withdrawSend(ctx, sends[index], err)
+		}
+		settle(index, sends[index].id, err)
+	}
+
+	var batches []*sqsBatch
+	var alone []int
+	for _, index := range firsts {
+		send := sends[index]
+		if send.id == "" {
+			continue
+		}
+		if scheduled(send.delay) {
+			alone = append(alone, index)
+			continue
+		}
+		body, err := messageBody(send.id, input.Items[index].Message)
+		if err != nil {
+			sent(index, err)
+			continue
+		}
+		if len(batches) == 0 || !batches[len(batches)-1].fits(body) {
+			batches = append(batches, &sqsBatch{})
+		}
+		batches[len(batches)-1].add(index, body, send.delay)
+	}
+	// A message SQS refused in a batch is sent alone, as Queue sends it, so
+	// it is retried and refused as Queue's is.
+	refused := make([][]int, len(batches))
+	parallel(len(batches), func(position int) {
+		batch := batches[position]
+		accepted, rest, err := w.sendBatch(ctx, batch)
+		if err != nil {
+			for _, index := range batch.indexes {
+				sent(index, err)
+			}
+			return
+		}
+		for _, index := range accepted {
+			sent(index, nil)
+		}
+		refused[position] = rest
+	})
+	alone = append(alone, slices.Concat(refused...)...)
+	parallel(len(alone), func(position int) {
+		index := alone[position]
+		sent(index, w.publishSend(ctx, sends[index], input.Items[index].Message))
+	})
+
+	for _, index := range repeats {
+		result, err := w.Queue(ctx, item(index))
+		settle(index, result.MessageID, err)
+	}
+	return results, nil
+}
+
+// storeSend stores a QUEUE# record of input and claims its idempotency key
+// for the record's message, which is then published by its ID. It returns
+// held, the ID of the message that holds the key already, when there is one,
+// and then leaves nothing stored.
+func (w *World) storeSend(ctx context.Context, input worlds.QueueInput) (send storedSend, held string, err error) {
+	if err := ctx.Err(); err != nil {
+		return storedSend{}, "", err
+	}
 	delay := input.Opts.Delay
 	publishDelay := delay
 	if w.scheduler == nil {
@@ -39,16 +158,15 @@ func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.Queu
 		// up to maxSQSOnlyDelay. A wait's timer hops every maxSQSDelay, and
 		// one for a wait due later is refused with the rest.
 		if delay > maxSQSOnlyDelay || waitBeyond(input.Message, time.Now().Add(maxSQSOnlyDelay)) {
-			return worlds.QueueResult{}, errDueBeyondSQS
+			return storedSend{}, "", errDueBeyondSQS
 		}
 		publishDelay = min(delay, maxSQSDelay)
 	}
-	id := ulid.Make().String()
-	runID := input.Message.RunID()
+	send = storedSend{id: ulid.Make().String(), runID: input.Message.RunID(), key: input.Opts.IdempotencyKey, delay: publishDelay}
 	now := time.Now()
-	item, err := queueItem(id, input, now)
+	item, err := queueItem(send.id, input, now)
 	if err != nil {
-		return worlds.QueueResult{}, err
+		return storedSend{}, "", err
 	}
 	if delay > 0 {
 		notBefore := now.Add(delay)
@@ -60,49 +178,51 @@ func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.Queu
 		setTime(item, "expiresAt", &expiresAt)
 	}
 	if scheduled(publishDelay) {
-		item["schedule"] = avs(scheduleName(id))
+		item["schedule"] = avs(scheduleName(send.id))
 	}
 	if err := checkItemSize(item); err != nil {
-		return worlds.QueueResult{}, err
+		return storedSend{}, "", err
 	}
 	if _, err := w.dynamo.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName:           awsv2.String(w.config.TableName),
 		Item:                item,
 		ConditionExpression: awsv2.String("attribute_not_exists(pk)"),
 	}); err != nil {
-		return worlds.QueueResult{}, err
+		return storedSend{}, "", err
 	}
-	key := input.Opts.IdempotencyKey
-	if key != "" {
-		existing, err := w.claimKey(ctx, runID, key, id, now)
-		if err == nil && existing != "" {
-			err = w.deleteQueueRecord(ctx, id)
-			return worlds.QueueResult{MessageID: existing}, err
-		}
-		if err != nil {
-			if cleanup := w.deleteQueueRecord(context.WithoutCancel(ctx), id); cleanup != nil {
-				return worlds.QueueResult{}, errors.Join(err, cleanup)
-			}
-			return worlds.QueueResult{}, err
-		}
+	if send.key == "" {
+		return send, "", nil
 	}
-	if err := w.publish(ctx, queue, id, input.Message, publishDelay, scheduleName(id)); err != nil {
-		cleanup := w.deleteQueueRecord(context.WithoutCancel(ctx), id)
-		if key != "" {
-			cleanup = errors.Join(cleanup, w.releaseKey(context.WithoutCancel(ctx), runID, key, id))
+	held, err = w.claimKey(ctx, send.runID, send.key, send.id, now)
+	if err != nil {
+		if cleanup := w.deleteQueueRecord(context.WithoutCancel(ctx), send.id); cleanup != nil {
+			err = errors.Join(err, cleanup)
 		}
-		if cleanup != nil {
-			return worlds.QueueResult{}, errors.Join(err, cleanup)
-		}
-		return worlds.QueueResult{}, err
+		return storedSend{}, "", err
 	}
-	return worlds.QueueResult{MessageID: id}, nil
+	if held != "" {
+		return storedSend{}, held, w.deleteQueueRecord(ctx, send.id)
+	}
+	return send, "", nil
 }
 
-// QueueBatch queues the items one after another, and reports an item that
-// failed in its result.
-func (w *World) QueueBatch(ctx context.Context, input worlds.QueueBatchInput) ([]worlds.QueueBatchResult, error) {
-	return worlds.QueueEach(ctx, w.Queue, input), nil
+// publishSend publishes a stored send, whose message is message.
+func (w *World) publishSend(ctx context.Context, send storedSend, message worlds.QueuePayload) error {
+	return w.publish(ctx, w.target(), send.id, message, send.delay, scheduleName(send.id))
+}
+
+// withdrawSend removes the record and the claim of a send that failed with
+// err, and returns err with what failed of the removal.
+func (w *World) withdrawSend(ctx context.Context, send storedSend, err error) error {
+	ctx = context.WithoutCancel(ctx)
+	cleanup := w.deleteQueueRecord(ctx, send.id)
+	if send.key != "" {
+		cleanup = errors.Join(cleanup, w.releaseKey(ctx, send.runID, send.key, send.id))
+	}
+	if cleanup != nil {
+		return errors.Join(err, cleanup)
+	}
+	return err
 }
 
 // claimKey claims an idempotency key of runID for message id with a DEDUPE#
@@ -242,6 +362,15 @@ func (w *World) deleteQueueRecord(ctx context.Context, id string) error {
 	return err
 }
 
+// storedSend is a message whose record is stored and whose idempotency key is
+// claimed, to be published after delay.
+type storedSend struct {
+	id    string
+	runID worlds.RunID
+	key   string
+	delay time.Duration
+}
+
 type queueRecord struct {
 	// queueName is the queue the message was sent to.
 	queueName string
@@ -283,4 +412,23 @@ func queueItem(id string, input worlds.QueueInput, now time.Time) (map[string]dd
 func dedupeKey(runID worlds.RunID, idempotencyKey string) map[string]ddb.AttributeValue {
 	sum := sha256.Sum256([]byte(idempotencyKey))
 	return key("DEDUPE#"+string(runID)+"#"+base64.RawURLEncoding.EncodeToString(sum[:]), "META")
+}
+
+// parallel calls do with each of 0 to count-1, up to maxParallelSends at once,
+// and returns when every call has.
+func parallel(count int, do func(int)) {
+	var calls sync.WaitGroup
+	next := make(chan int)
+	for range min(count, maxParallelSends) {
+		calls.Go(func() {
+			for index := range next {
+				do(index)
+			}
+		})
+	}
+	for index := range count {
+		next <- index
+	}
+	close(next)
+	calls.Wait()
 }
