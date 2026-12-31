@@ -451,8 +451,9 @@ func finishedRunOutput(ctx context.Context, world World, run worlds.Run) ([]byte
 }
 
 // waitForRun waits for runID to finish, through transient World errors, and
-// returns it without its input, or the zero Run when it does not exist. The returned run keeps ExpiredAt only
-// once it has passed, so a replay of the step reaches the same answer later.
+// returns it without its input, or the zero Run when it does not exist. The
+// returned run keeps ExpiredAt only once it has passed, so a replay of the step
+// reaches the same answer later.
 func waitForRun(ctx context.Context, runID worlds.RunID) (worlds.Run, error) {
 	world, err := worldFromContext(ctx)
 	if err != nil {
