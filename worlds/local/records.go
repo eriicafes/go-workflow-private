@@ -20,6 +20,11 @@ const runColumns = "seq, seq_in_band, doc"
 // event.
 var maxEventPageBytes = 8 << 20
 
+// skippedInputBytes is the size of a step event's document from which a read
+// may leave its input out. A smaller one keeps it: a delivery that resumes an
+// inline step then needs no second read for its input.
+const skippedInputBytes = 2 << 10
+
 // clock returns the current time as the World records it.
 func (w *World) clock() time.Time { return recorded(w.now()) }
 
@@ -197,8 +202,13 @@ func (s *store) listEvents(query eventQuery) ([]worlds.Event, bool, error) {
 		// Without the hint SQLite scans the run by its primary key.
 		source = "events INDEXED BY events_by_correlation"
 	}
-	statement := "SELECT doc FROM " + source + " WHERE run_id = ?"
-	args := []any{string(query.runID)}
+	doc, args := "doc", []any{}
+	if query.skipInputs {
+		doc = "CASE WHEN event_type IN ('step_created', 'step_started') AND octet_length(doc) >= ? THEN json_remove(doc, '$.eventData.input') ELSE doc END"
+		args = append(args, skippedInputBytes)
+	}
+	statement := "SELECT " + doc + " FROM " + source + " WHERE run_id = ?"
+	args = append(args, string(query.runID))
 	if query.correlationID != "" {
 		statement += " AND correlation_id = ?"
 		args = append(args, query.correlationID)
@@ -559,6 +569,8 @@ type eventQuery struct {
 	limit int
 	// capped ends the page at maxEventPageBytes.
 	capped bool
+	// skipInputs leaves out the inputs of step events from skippedInputBytes.
+	skipInputs bool
 }
 
 // millis returns at as epoch milliseconds, as the columns hold times.

@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eriicafes/go-workflow"
 	"github.com/eriicafes/go-workflow/worlds"
 	"github.com/eriicafes/workflow-sdk-native/go/protocol"
 )
@@ -681,4 +685,112 @@ func batchEvent(t *testing.T, eventType worlds.EventType, correlationID string, 
 		t.Fatal(err)
 	}
 	return worlds.EventsCreateRequest{EventType: eventType, CorrelationID: correlationID, Data: encoded}
+}
+
+// TestReplayReadLeavesOutLargeStepInputs checks a replay's read has the
+// inputs of steps under skippedInputBytes only.
+func TestReplayReadLeavesOutLargeStepInputs(t *testing.T) {
+	world := newTestWorld(t)
+	runID := startRun(t, world, "")
+	for id, size := range map[string]int{"step_small": 100, "step_large": 100_000} {
+		data := protocol.StepCreatedData{StepName: "sized", Input: make([]byte, size)}
+		if _, err := world.EventsCreate(context.Background(), worlds.EventsCreateInput{RunID: runID, Event: worlds.EventsCreateRequest{EventType: worlds.EventTypeStepCreated, CorrelationID: id, Data: marshalData(data)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := world.EventsList(context.Background(), worlds.EventsListInput{RunID: runID, ResolveData: worlds.EventsResolveDataSkipStepInputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := map[string]int{}
+	for _, event := range page.Data {
+		if event.EventType == worlds.EventTypeStepCreated {
+			var data protocol.StepCreatedData
+			if err := protocol.Unmarshal(event.Data, &data); err != nil || data.StepName != "sized" {
+				t.Fatalf("data of %s = %+v, %v", event.CorrelationID, data, err)
+			}
+			sizes[event.CorrelationID] = len(data.Input)
+		}
+	}
+	if len(sizes) != 2 || sizes["step_small"] != 100 || sizes["step_large"] != 0 {
+		t.Fatalf("input sizes = %v, want the small one only", sizes)
+	}
+}
+
+// TestReplayReadOfAColumnWithoutAnInput checks a replay's read returns step
+// data whole when the ends of its column don't tell where an input is.
+func TestReplayReadOfAColumnWithoutAnInput(t *testing.T) {
+	world := newTestWorld(t)
+	runID := startRun(t, world, "")
+	name := strings.Repeat("n", 5000)
+	data := marshalData(protocol.StepCreatedData{StepName: name, Input: []byte("input")})
+	if _, err := world.EventsCreate(context.Background(), worlds.EventsCreateInput{RunID: runID, Event: worlds.EventsCreateRequest{EventType: worlds.EventTypeStepCreated, CorrelationID: "step_a", Data: data}}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := world.EventsList(context.Background(), worlds.EventsListInput{RunID: runID, ResolveData: worlds.EventsResolveDataSkipStepInputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got protocol.StepCreatedData
+	if err := protocol.Unmarshal(page.Data[len(page.Data)-1].Data, &got); err != nil || got.StepName != name || string(got.Input) != "input" {
+		t.Fatalf("data = %+v, %v, want it whole", got, err)
+	}
+}
+
+type resumedStepInput struct{ Size int }
+
+type resumedStepOutput struct{ Sizes []int }
+
+func (resumedStepInput) Workflow(resumedStepOutput) {}
+
+// TestResumedInlineStepReadsItsSkippedInput checks a delivery that resumes an
+// inline step another delivery left running runs it with its input, which the
+// replay's read left out.
+func TestResumedInlineStepReadsItsSkippedInput(t *testing.T) {
+	t.Parallel()
+	url, schema := testSchema(t)
+	started := make(chan struct{})
+	attempts := new(atomic.Int32)
+	size := func(ctx context.Context, input []byte) (int, error) {
+		if len(input) > skippedInputBytes && attempts.Add(1) == 1 {
+			close(started)
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		return len(input), nil
+	}
+	registry := new(workflow.Registry)
+	workflow.Register(registry, func(ctx context.Context, input resumedStepInput) (resumedStepOutput, error) {
+		var output resumedStepOutput
+		for _, n := range []int{10, input.Size, 20} {
+			got, err := workflow.Step(ctx, size, make([]byte, n))
+			if err != nil {
+				return output, err
+			}
+			output.Sizes = append(output.Sizes, got)
+		}
+		return output, nil
+	})
+	workflow.RegisterStep(registry, size)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	first := openWorld(t, testPool(t, url, schema), Config{Executor: registry, ShutdownGrace: -1})
+	run, err := workflow.Start(workflow.NewContext(ctx, first), resumedStepInput{Size: 100_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	first.Close()
+	second := workflow.NewContext(ctx, openWorld(t, testPool(t, url, schema), Config{Executor: registry}))
+	again, err := workflow.GetRun[resumedStepOutput](second, run.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := again.Value(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(output.Sizes, []int{10, 100_000, 20}) || attempts.Load() != 2 {
+		t.Fatalf("sizes = %v after %d attempts, want the input again in a second one", output.Sizes, attempts.Load())
+	}
 }

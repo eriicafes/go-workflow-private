@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math/rand/v2"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/eriicafes/go-workflow/worlds"
@@ -60,6 +62,68 @@ func TestColumnsAreWrittenAsCborXDoes(t *testing.T) {
 			t.Errorf("malformed column %s reads as %x", column, got)
 		}
 	}
+}
+
+// TestColumnWithoutItsInput checks that a step's column read by its ends is
+// the whole column without the input, or is refused, over random columns.
+func TestColumnWithoutItsInput(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	text := func(limit int) string { return strings.Repeat("n", random.IntN(limit)) }
+	skimmed := 0
+	for range 5000 {
+		input := make([]byte, 1+random.IntN(4000))
+		for i := range input {
+			input[i] = byte(random.Uint32())
+		}
+		fields := []any{
+			protocol.StepCreatedData{StepName: "s" + text(100), WorkflowName: text(100), Input: input, Inline: random.IntN(2) == 0, CreatorMessageID: text(80)},
+			protocol.StepStartedData{StepName: "s" + text(1200), WorkflowName: text(1200), Input: input, Inline: true, Attempt: 1},
+			protocol.StepStartedData{StepName: "s" + text(3000), Attempt: 2},
+			map[string]any{"input": input},
+			map[string]any{"input": text(3000), "z": []any{1.5, text(20), map[string]any{"input": input}}},
+		}[random.IntN(5)]
+		column, err := encodeColumn(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if random.IntN(10) == 0 {
+			column[random.IntN(len(column))] ^= 1 << random.IntN(8)
+		}
+		if len(column) < 2*inputEdgeBytes {
+			continue
+		}
+		got, err := decodeWithoutInput(column[:inputEdgeBytes], column[len(column)-inputEdgeBytes:], len(column))
+		if errors.Is(err, errSkimmed) {
+			continue
+		}
+		skimmed++
+		var gotFields, want map[string]any
+		if err != nil || protocol.Unmarshal(got, &gotFields) != nil {
+			t.Fatalf("column %x reads as %x, %v", column, got, err)
+		}
+		if err := decodeColumn(column, &want); err != nil {
+			t.Fatalf("the whole column does not read: %v", err)
+		}
+		delete(want, "input")
+		if !reflect.DeepEqual(gotFields, want) {
+			t.Fatalf("fields = %v, want %v", gotFields, want)
+		}
+	}
+	if skimmed < 500 {
+		t.Fatalf("%d columns were read by their ends, want most large ones", skimmed)
+	}
+}
+
+// Ends of no column, and sizes that don't fit them, are refused.
+func FuzzColumnWithoutItsInput(f *testing.F) {
+	column, _ := encodeColumn(protocol.StepCreatedData{StepName: "s", Input: make([]byte, 3000)})
+	f.Add(column[:40], column[len(column)-40:], len(column))
+	f.Add([]byte{0xb9, 0, 1, 0x65, 'i', 'n', 'p', 'u', 't', 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, []byte{0}, 0)
+	f.Fuzz(func(t *testing.T, head, tail []byte, size int) {
+		if data, err := decodeWithoutInput(head, tail, size); err != nil && !errors.Is(err, errSkimmed) {
+			t.Fatalf("decodeWithoutInput = %x, %v", data, err)
+		}
+	})
 }
 
 // TestRepeatedAttrSetIsRefused checks a step's attr_set is written once for

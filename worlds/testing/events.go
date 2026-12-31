@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -449,6 +450,86 @@ func conformEventsList(t *testing.T, world worlds.World) {
 	nextCorrelated, err := world.EventsListByCorrelationID(ctx, worlds.EventsListByCorrelationIDInput{RunID: runID, CorrelationID: "wait_a", Pagination: worlds.PaginationOptions{Limit: 1, Cursor: firstCorrelated.Cursor}})
 	if err != nil || len(nextCorrelated.Data) != 1 || nextCorrelated.Data[0].EventID != worlds.EventIDForSlot(5) || nextCorrelated.HasMore {
 		t.Fatalf("second correlated page = %#v err=%v", nextCorrelated, err)
+	}
+}
+
+// conformSkippedStepInputs checks a read that may leave out step inputs
+// returns the events any other read does, but for those inputs, and that every
+// other read has them.
+func conformSkippedStepInputs(t *testing.T, world worlds.World) {
+	ctx := context.Background()
+	runID := conformCreateRun(t, world, "skip-inputs")
+	inputs := map[string][]byte{}
+	for i, size := range []int{1, 500, 1900, 2000, 2048, 5000, 200_000} {
+		input := bytes.Repeat([]byte("input"), size/5+1)[:size]
+		created, started := fmt.Sprintf("step_created_%d", i), fmt.Sprintf("step_started_%d", i)
+		inputs[created], inputs[started] = input, input
+		conformAppend(t, world, runID, worlds.EventTypeStepCreated, created, protocol.StepCreatedData{StepName: "sized", WorkflowName: "skip-inputs", Input: input, CreatorMessageID: "msg"})
+		conformAppend(t, world, runID, worlds.EventTypeStepStarted, created, protocol.StepStartedData{StepName: "sized", Attempt: 1})
+		conformAppend(t, world, runID, worlds.EventTypeStepCompleted, created, protocol.StepResultData{StepName: "sized", Result: input})
+		conformAppend(t, world, runID, worlds.EventTypeStepStarted, started, protocol.StepStartedData{StepName: "sized", WorkflowName: "skip-inputs", Input: input, Inline: true, Attempt: 1})
+	}
+	fields := func(event worlds.Event) (worlds.Event, map[string]any) {
+		t.Helper()
+		var data map[string]any
+		if len(event.Data) != 0 {
+			if err := protocol.Unmarshal(event.Data, &data); err != nil {
+				t.Fatalf("data of %s: %v", event.EventID, err)
+			}
+		}
+		event.Data = nil
+		return event, data
+	}
+	same := func(name string, whole, skipped worlds.PaginatedResponse[worlds.Event]) {
+		t.Helper()
+		if len(whole.Data) == 0 || len(whole.Data) != len(skipped.Data) || whole.HasMore != skipped.HasMore || whole.Cursor != skipped.Cursor {
+			t.Fatalf("%s: %d events, cursor %q without step inputs, want %d, %q", name, len(skipped.Data), skipped.Cursor, len(whole.Data), whole.Cursor)
+		}
+		for i := range whole.Data {
+			event, data := fields(whole.Data[i])
+			got, gotData := fields(skipped.Data[i])
+			if creates := event.EventType == worlds.EventTypeStepCreated || worlds.StartCreatesStep(whole.Data[i].Data); creates {
+				if input, _ := data["input"].([]byte); !bytes.Equal(input, inputs[event.CorrelationID]) {
+					t.Fatalf("%s: %s has an input of %d bytes, want %d", name, event.CorrelationID, len(input), len(inputs[event.CorrelationID]))
+				}
+				if _, ok := gotData["input"]; !ok {
+					delete(data, "input")
+				}
+			}
+			if !reflect.DeepEqual(event, got) || !reflect.DeepEqual(data, gotData) {
+				t.Fatalf("%s: event without step inputs = %+v %v, want %+v %v", name, got, gotData, event, data)
+			}
+		}
+	}
+	for _, pagination := range []worlds.PaginationOptions{{}, {Limit: 5}, {Limit: 5, SortOrder: worlds.SortOrderDescending}} {
+		for more := true; more; {
+			whole, err := world.EventsList(ctx, worlds.EventsListInput{RunID: runID, Pagination: pagination})
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipped, err := world.EventsList(ctx, worlds.EventsListInput{RunID: runID, Pagination: pagination, ResolveData: worlds.EventsResolveDataSkipStepInputs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			same(fmt.Sprintf("EventsList %+v", pagination), whole.PaginatedResponse, skipped.PaginatedResponse)
+			more, pagination.Cursor = whole.HasMore, whole.Cursor
+		}
+	}
+	for id, input := range inputs {
+		whole, err := world.EventsListByCorrelationID(ctx, worlds.EventsListByCorrelationIDInput{RunID: runID, CorrelationID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		skipped, err := world.EventsListByCorrelationID(ctx, worlds.EventsListByCorrelationIDInput{RunID: runID, CorrelationID: id, ResolveData: worlds.EventsResolveDataSkipStepInputs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		same("EventsListByCorrelationID "+id, whole, skipped)
+		// A delivery that needs an input the log's page lacks reads its event.
+		event, err := world.EventsGet(ctx, worlds.EventsGetInput{RunID: runID, EventID: whole.Data[0].EventID})
+		if _, data := fields(event); err != nil || !bytes.Equal(data["input"].([]byte), input) {
+			t.Fatalf("EventsGet of %s = %v, %v, want its input", id, data, err)
+		}
 	}
 }
 

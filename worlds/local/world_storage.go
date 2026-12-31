@@ -246,7 +246,7 @@ func (w *World) EventsList(ctx context.Context, input worlds.EventsListInput) (w
 		if err != nil {
 			return err
 		}
-		events, hasMore, err := s.listEvents(eventQuery{runID: input.RunID, after: eventCursor(input.Pagination.Cursor), descending: input.Pagination.SortOrder == worlds.SortOrderDescending, limit: input.Pagination.Limit, capped: true})
+		events, hasMore, err := s.listEvents(eventQuery{runID: input.RunID, after: eventCursor(input.Pagination.Cursor), descending: input.Pagination.SortOrder == worlds.SortOrderDescending, limit: input.Pagination.Limit, capped: true, skipInputs: input.ResolveData == worlds.EventsResolveDataSkipStepInputs})
 		if err != nil {
 			return err
 		}
@@ -265,7 +265,7 @@ func (w *World) EventsListByCorrelationID(ctx context.Context, input worlds.Even
 	var page worlds.PaginatedResponse[worlds.Event]
 	err := w.read(ctx, func(s *store) error {
 		// A missing run has no events.
-		events, hasMore, err := s.listEvents(eventQuery{runID: input.RunID, correlationID: input.CorrelationID, after: eventCursor(input.Pagination.Cursor), descending: input.Pagination.SortOrder == worlds.SortOrderDescending, limit: input.Pagination.Limit, capped: true})
+		events, hasMore, err := s.listEvents(eventQuery{runID: input.RunID, correlationID: input.CorrelationID, after: eventCursor(input.Pagination.Cursor), descending: input.Pagination.SortOrder == worlds.SortOrderDescending, limit: input.Pagination.Limit, capped: true, skipInputs: input.ResolveData == worlds.EventsResolveDataSkipStepInputs})
 		if err != nil {
 			return err
 		}
