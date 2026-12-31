@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/eriicafes/go-workflow/worlds"
 	"github.com/oklog/ulid/v2"
 )
@@ -21,6 +22,10 @@ const (
 	// Config.Scheduler: SQS reaches it in hops of maxSQSDelay, its message
 	// sent again on each early arrival.
 	maxSQSOnlyDelay = time.Hour
+	// maxSQSBatch and maxSQSBatchBytes are the most messages, and the most
+	// bytes of their bodies, that one SendMessageBatch takes from every queue.
+	maxSQSBatch      = 10
+	maxSQSBatchBytes = 256 << 10
 	// maxSQSVisibility is the longest visibility timeout SQS accepts.
 	maxSQSVisibility = 12 * time.Hour
 	// visibilityHeartbeat is how often a running delivery extends its
@@ -55,18 +60,47 @@ func (w *World) target() target {
 // minutes, and otherwise through a one-time schedule named schedule.
 func (w *World) publish(ctx context.Context, queue target, id string, message worlds.QueuePayload, delay time.Duration, schedule string) error {
 	if !scheduled(delay) {
-		body, err := json.Marshal(queueMessage{ID: id, Message: &message})
+		body, err := messageBody(id, message)
 		if err != nil {
 			return err
 		}
 		_, err = w.sqs.SendMessage(ctx, &sqs.SendMessageInput{
 			QueueUrl:     awsv2.String(queue.url),
-			MessageBody:  awsv2.String(string(body)),
+			MessageBody:  awsv2.String(body),
 			DelaySeconds: delaySeconds(delay),
 		})
 		return err
 	}
 	return w.createSchedule(ctx, schedule, time.Now().Add(delay), scheduleBody(id, message), queue)
+}
+
+// sendBatch sends batch in one request and returns the indexes of the messages
+// SQS accepted and refused. A batch of one message is refused without a
+// request, to be sent alone. An error leaves the outcome of every message
+// unknown.
+func (w *World) sendBatch(ctx context.Context, batch *sqsBatch) (accepted, refused []int, err error) {
+	if len(batch.indexes) == 1 {
+		return nil, batch.indexes, nil
+	}
+	output, err := w.sqs.SendMessageBatch(ctx, &sqs.SendMessageBatchInput{
+		QueueUrl: awsv2.String(w.target().url),
+		Entries:  batch.entries,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	successful := make(map[string]bool, len(output.Successful))
+	for _, entry := range output.Successful {
+		successful[awsv2.ToString(entry.Id)] = true
+	}
+	for position, entry := range batch.entries {
+		if successful[awsv2.ToString(entry.Id)] {
+			accepted = append(accepted, batch.indexes[position])
+		} else {
+			refused = append(refused, batch.indexes[position])
+		}
+	}
+	return accepted, refused, nil
 }
 
 // consume handles one SQS batch. Records whose queue item is gone were
@@ -239,6 +273,7 @@ func (w *World) resend(ctx context.Context, id string, record queueRecord, delay
 // sqsAPI is the subset of the SQS client used by World.
 type sqsAPI interface {
 	SendMessage(context.Context, *sqs.SendMessageInput, ...func(*sqs.Options)) (*sqs.SendMessageOutput, error)
+	SendMessageBatch(context.Context, *sqs.SendMessageBatchInput, ...func(*sqs.Options)) (*sqs.SendMessageBatchOutput, error)
 	ChangeMessageVisibility(context.Context, *sqs.ChangeMessageVisibilityInput, ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityOutput, error)
 }
 
@@ -256,6 +291,29 @@ func (dueBeyondSQSError) Unwrap() error { return worlds.ErrQueueDelayUnsupported
 type queueMessage struct {
 	ID      string               `json:"id"`
 	Message *worlds.QueuePayload `json:"message,omitempty"`
+}
+
+// sqsBatch is the entries of one SendMessageBatch, the index of each one's
+// message, and the size of their bodies.
+type sqsBatch struct {
+	entries []sqstypes.SendMessageBatchRequestEntry
+	indexes []int
+	size    int
+}
+
+// fits reports whether the batch takes one more message with body.
+func (b *sqsBatch) fits(body string) bool {
+	return len(b.entries) == 0 || len(b.entries) < maxSQSBatch && b.size+len(body) <= maxSQSBatchBytes
+}
+
+func (b *sqsBatch) add(index int, body string, delay time.Duration) {
+	b.entries = append(b.entries, sqstypes.SendMessageBatchRequestEntry{
+		Id:           awsv2.String(strconv.Itoa(index)),
+		MessageBody:  awsv2.String(body),
+		DelaySeconds: delaySeconds(delay),
+	})
+	b.indexes = append(b.indexes, index)
+	b.size += len(body)
 }
 
 // executor executes deliveries, as worlds.BoundExecutor does.
@@ -276,6 +334,12 @@ func waitBeyond(message worlds.QueuePayload, limit time.Time) bool {
 		return false
 	}
 	return message.WorkflowInvoke.WaitContinuation.ResumeAt.After(limit)
+}
+
+// messageBody is the body of message id's SQS message.
+func messageBody(id string, message worlds.QueuePayload) (string, error) {
+	body, err := json.Marshal(queueMessage{ID: id, Message: &message})
+	return string(body), err
 }
 
 // scheduleBody is the body a schedule sends: message id with its message, or

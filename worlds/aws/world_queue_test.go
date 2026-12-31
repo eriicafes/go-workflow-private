@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,6 +161,142 @@ func TestQueueReleasesTheKeyWhenPublishingFails(t *testing.T) {
 	result, err := world.Queue(ctx, testInput("wf", worlds.WorkflowInvokePayload{RunID: "wrun_a"}, worlds.QueueOptions{IdempotencyKey: "key"}))
 	if err != nil || !dynamo.has(result.MessageID) || len(queue.sent()) != 1 {
 		t.Fatalf("retry = %+v, %v", result, err)
+	}
+}
+
+// A batch is sent in SQS batches within SQS's limits, and its results are in
+// the order of its items, whatever happens to each.
+func TestQueueBatchSendsInBatches(t *testing.T) {
+	ctx := context.Background()
+	dynamo, queue, schedules := newFakeDynamo(), &fakeSQS{}, newFakeScheduler()
+	world := testWorld(t, dynamo, queue, schedules)
+	held, err := world.Queue(ctx, testInput("wf", worlds.WorkflowInvokePayload{RunID: "wrun_a", StepID: "held"}, worlds.QueueOptions{IdempotencyKey: "held"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []worlds.QueueBatchItem
+	add := func(step string, opts worlds.QueueOptions) int {
+		items = append(items, worlds.QueueBatchItem{Message: worlds.QueuePayload{WorkflowInvoke: &worlds.WorkflowInvokePayload{RunID: "wrun_a", StepID: worlds.StepID(step)}}, Opts: opts})
+		return len(items) - 1
+	}
+	for index := range 12 {
+		add(fmt.Sprintf("step_%d", index), worlds.QueueOptions{IdempotencyKey: fmt.Sprint(index), Delay: time.Duration(index) * time.Second})
+	}
+	repeat := add("step_0", worlds.QueueOptions{IdempotencyKey: "0"})
+	taken := add("held", worlds.QueueOptions{IdempotencyKey: "held"})
+	later := add("later", worlds.QueueOptions{Delay: time.Hour})
+	large := add("large", worlds.QueueOptions{})
+	items[large].Message.WorkflowInvoke.CompleteWaits = []string{strings.Repeat("x", maxSQSBatchBytes-100)}
+	last := add("last", worlds.QueueOptions{})
+
+	results, err := world.QueueBatch(ctx, worlds.QueueBatchInput{QueueName: worlds.WorkflowQueueName("wf"), Items: items})
+	if err != nil || len(results) != len(items) {
+		t.Fatalf("%d results, %v; want %d", len(results), err, len(items))
+	}
+	for index, result := range results {
+		if result.Err != nil {
+			t.Fatalf("item %d: %v", index, result.Err)
+		}
+		record, found, err := world.queueRecord(ctx, result.MessageID)
+		if err != nil || !found || record.message.WorkflowInvoke.StepID != items[index].Message.WorkflowInvoke.StepID {
+			t.Fatalf("item %d: record = %+v, %v, %v", index, record.message.WorkflowInvoke, found, err)
+		}
+	}
+	if results[repeat].MessageID != results[0].MessageID || results[taken].MessageID != held.MessageID {
+		t.Fatal("an item whose key is held did not return the holder's message")
+	}
+	if schedules.schedules[scheduleName(results[later].MessageID)] == nil || schedules.count() != 1 {
+		t.Fatal("the message due in an hour is not scheduled")
+	}
+	// Twelve steps, the large message and the last one, after the held one.
+	delays := map[string]int32{}
+	for _, message := range queue.sent()[1:] {
+		var body queueMessage
+		if err := json.Unmarshal([]byte(awsv2.ToString(message.MessageBody)), &body); err != nil {
+			t.Fatal(err)
+		}
+		delays[body.ID] = message.DelaySeconds
+	}
+	if len(queue.sent()) != 15 || len(delays) != 14 || delays[results[7].MessageID] != 7 || delays[results[last].MessageID] != 0 {
+		t.Fatalf("%d sends, delays %v", len(queue.sent()), delays)
+	}
+	slices.Sort(queue.batches)
+	if !slices.Equal(queue.batches, []int{2, 10}) {
+		t.Fatalf("SQS batches of %v, want 10 and 2", queue.batches)
+	}
+}
+
+// Queueing a batch leaves what queueing its items one after another does,
+// with each item's outcome in its result.
+func TestQueueBatchMatchesQueue(t *testing.T) {
+	ctx := context.Background()
+	refused := errors.New("refused")
+	for seed := range uint64(500) {
+		random := rand.New(rand.NewPCG(seed, 1))
+		var schedules, eachSchedules *fakeScheduler
+		if random.IntN(2) == 0 {
+			schedules, eachSchedules = newFakeScheduler(), newFakeScheduler()
+		}
+		dynamo, queue := newFakeDynamo(), &fakeSQS{}
+		eachDynamo, eachQueue := newFakeDynamo(), &fakeSQS{}
+		world, each := testWorld(t, dynamo, queue, schedules), testWorld(t, eachDynamo, eachQueue, eachSchedules)
+		// SQS refuses the steps whose name says so, and Scheduler or SQS
+		// SQS refuses the steps whose name says so, and every message in some
+		// batches.
+		failing := func(input string) error {
+			if strings.Contains(input, "refused") {
+				return refused
+			}
+			return nil
+		}
+		queue.fail, eachQueue.fail = failing, failing
+		// A batch may refuse a message that a send alone takes.
+		queue.refuse = func(body string) bool { return failing(body) != nil || strings.Contains(body, "flaky") }
+		if random.IntN(10) == 0 {
+			queue.err, eachQueue.err = refused, refused
+		}
+		input := worlds.QueueBatchInput{QueueName: worlds.WorkflowQueueName("wf")}
+		for range random.IntN(40) {
+			step := []string{"step", "refused", "flaky"}[random.IntN(3)] + fmt.Sprint(random.IntN(30))
+			opts := worlds.QueueOptions{Delay: []time.Duration{0, 0, time.Minute, 30 * time.Minute, 2 * time.Hour}[random.IntN(5)]}
+			if random.IntN(3) > 0 {
+				opts.IdempotencyKey = step
+			}
+			input.Items = append(input.Items, worlds.QueueBatchItem{Message: worlds.QueuePayload{WorkflowInvoke: &worlds.WorkflowInvokePayload{RunID: "wrun_a", StepID: worlds.StepID(step)}}, Opts: opts})
+		}
+		results, err := world.QueueBatch(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := worlds.QueueEach(ctx, each.Queue, input)
+		if len(results) != len(want) {
+			t.Fatalf("seed %d: %d results, want %d", seed, len(results), len(want))
+		}
+		for index := range want {
+			if fmt.Sprint(results[index].Err) != fmt.Sprint(want[index].Err) || results[index].Retryable != want[index].Retryable {
+				t.Fatalf("seed %d item %d: %+v, want %+v", seed, index, results[index], want[index])
+			}
+			// The same items share a message.
+			for other := range index {
+				if (results[index].MessageID == results[other].MessageID) != (want[index].MessageID == want[other].MessageID) {
+					t.Fatalf("seed %d: items %d and %d share a message: %t", seed, other, index, results[index].MessageID == results[other].MessageID)
+				}
+			}
+		}
+		if len(queue.sent()) != len(eachQueue.sent()) || dynamo.count() != eachDynamo.count() || schedules != nil && schedules.count() != eachSchedules.count() {
+			t.Fatalf("seed %d: %d sends and %d items, want %d and %d", seed, len(queue.sent()), dynamo.count(), len(eachQueue.sent()), eachDynamo.count())
+		}
+	}
+}
+
+// A batch whose context ends stores nothing more and reports every item.
+func TestQueueBatchStopsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dynamo, queue := newFakeDynamo(), &fakeSQS{}
+	results, err := testWorld(t, dynamo, queue, nil).QueueBatch(ctx, worlds.QueueBatchInput{QueueName: worlds.WorkflowQueueName("wf"), Items: make([]worlds.QueueBatchItem, 40)})
+	if err != nil || len(results) != 40 || !errors.Is(results[0].Err, context.Canceled) || !errors.Is(results[39].Err, context.Canceled) || dynamo.count() != 0 || len(queue.sent()) != 0 {
+		t.Fatalf("%d results, %v, %d items, %d sends", len(results), err, dynamo.count(), len(queue.sent()))
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	sch "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/eriicafes/go-workflow/internal/nativecore/nativecoretest"
 	"github.com/eriicafes/go-workflow/worlds"
 	testingworld "github.com/eriicafes/go-workflow/worlds/testing"
@@ -434,8 +435,14 @@ func (f *fakeDynamo) count() int {
 }
 
 type fakeSQS struct {
-	mu         sync.Mutex
-	messages   []*sqs.SendMessageInput
+	mu       sync.Mutex
+	messages []*sqs.SendMessageInput
+	// batches holds the size of each SendMessageBatch, and refuse, when set,
+	// says whether one refuses the entry with body.
+	batches []int
+	refuse  func(body string) bool
+	// fail, when set, is SendMessage's error for body.
+	fail       func(body string) error
 	visibility []*sqs.ChangeMessageVisibilityInput
 	err        error
 }
@@ -453,8 +460,41 @@ func (f *fakeSQS) SendMessage(_ context.Context, input *sqs.SendMessageInput, _ 
 	if f.err != nil {
 		return nil, f.err
 	}
+	if f.fail != nil {
+		if err := f.fail(awsv2.ToString(input.MessageBody)); err != nil {
+			return nil, err
+		}
+	}
 	f.messages = append(f.messages, input)
 	return &sqs.SendMessageOutput{}, nil
+}
+
+// SendMessageBatch records the entries it accepts as SendMessage would.
+func (f *fakeSQS) SendMessageBatch(_ context.Context, input *sqs.SendMessageBatchInput, _ ...func(*sqs.Options)) (*sqs.SendMessageBatchOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.batches = append(f.batches, len(input.Entries))
+	if f.err != nil {
+		return nil, f.err
+	}
+	size := 0
+	for _, entry := range input.Entries {
+		size += len(awsv2.ToString(entry.MessageBody))
+	}
+	if len(input.Entries) > maxSQSBatch || size > maxSQSBatchBytes {
+		return nil, errors.New("fake: batch over SQS's limits")
+	}
+	output := &sqs.SendMessageBatchOutput{}
+	for _, entry := range input.Entries {
+		body := awsv2.ToString(entry.MessageBody)
+		if f.refuse != nil && f.refuse(body) {
+			output.Failed = append(output.Failed, sqstypes.BatchResultErrorEntry{Id: entry.Id, Code: awsv2.String("InternalError")})
+			continue
+		}
+		f.messages = append(f.messages, &sqs.SendMessageInput{QueueUrl: input.QueueUrl, MessageBody: entry.MessageBody, DelaySeconds: entry.DelaySeconds})
+		output.Successful = append(output.Successful, sqstypes.SendMessageBatchResultEntry{Id: entry.Id})
+	}
+	return output, nil
 }
 
 func (f *fakeSQS) sent() []*sqs.SendMessageInput {
