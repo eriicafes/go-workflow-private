@@ -92,20 +92,20 @@ func (w *World) RunsList(ctx context.Context, input worlds.RunsListInput) (world
 }
 
 func (w *World) RunsWaitForTerminalStatus(ctx context.Context, input worlds.RunsWaitForTerminalStatusInput) (worlds.Run, error) {
-	// Sleep on this process's commits, polling for other processes'.
+	// Sleep until this process ends the run or another process commits.
 	deadline := time.Now().Add(input.Timeout)
 	timer := time.NewTimer(input.Timeout)
 	defer timer.Stop()
 	for {
-		mark, err := w.mark(ctx)
-		if err != nil {
-			return worlds.Run{}, err
-		}
+		changed, release := w.signals.wait(subject{runEnd, string(input.RunID)})
 		run, err := w.RunsGet(ctx, worlds.RunsGetInput{RunID: input.RunID, ResolveData: input.ResolveData})
 		if err != nil || run.Status.Terminal() || !time.Now().Before(deadline) {
+			release()
 			return run, err
 		}
-		if err := w.waitChange(ctx, mark, timer.C); err != nil {
+		err = waitChange(ctx, changed, timer.C)
+		release()
+		if err != nil {
 			return worlds.Run{}, err
 		}
 	}
