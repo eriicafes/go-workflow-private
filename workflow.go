@@ -48,6 +48,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -105,6 +106,17 @@ const (
 // readers make. It is long so that waiting is one blocking call rather than a
 // series of short polls.
 const worldWait = time.Hour
+
+// A wait for a run that fails with a transient World error starts again, as
+// the Workflow SDK's returnValue does: up to maxReadRetries times in a row,
+// after readRetryDelay, which doubles with each up to maxReadRetryDelay. A
+// rate limit's own delay is honored up to maxReadRetryAfter.
+const (
+	maxReadRetries    = 10
+	readRetryDelay    = time.Second
+	maxReadRetryDelay = 30 * time.Second
+	maxReadRetryAfter = 5 * time.Minute
+)
 
 // Run is a handle to a run of a workflow whose output type is Out. Start and
 // Get return one. A Run has an independent lifetime. Use Cancel to cancel it.
@@ -438,29 +450,38 @@ func finishedRunOutput(ctx context.Context, world World, run worlds.Run) ([]byte
 	return worlds.OpenPayload(run.Output, keys)
 }
 
-// waitForRun waits for runID to finish and returns it without its input, or
-// the zero Run when it does not exist. The returned run keeps ExpiredAt only
-// once it has passed, so a replay of the step reaches the same answer later.
+// waitForRun waits for runID to finish, through transient World errors, and
+// returns it without its input, or the zero Run when it does not exist. The
+// returned run keeps ExpiredAt only once it has passed, so a replay of the step
+// reaches the same answer later.
 func waitForRun(ctx context.Context, runID worlds.RunID) (worlds.Run, error) {
 	world, err := worldFromContext(ctx)
 	if err != nil {
 		return worlds.Run{}, err
 	}
+	retries := 0
 	for {
 		run, err := world.RunsWaitForTerminalStatus(ctx, worlds.RunsWaitForTerminalStatusInput{RunID: runID, Timeout: worldWait})
+		delay := 10 * time.Millisecond
 		switch {
 		case errors.Is(err, worlds.ErrRunNotFound):
 			return worlds.Run{}, nil
-		case err != nil:
+		case err != nil && (ctx.Err() != nil || retries == maxReadRetries || !worlds.IsRetryableWorldError(err)):
 			return worlds.Run{}, err
+		case err != nil:
+			delay = min(worlds.DeliveryRetryDelay(err, min(readRetryDelay<<retries, maxReadRetryDelay)), maxReadRetryAfter)
+			retries++
+			slog.Warn("workflow: wait for run failed, retrying", "runId", runID, "attempt", retries, "retryIn", delay, "error", err)
 		case run.Status.Terminal():
 			run.Input = nil
 			if !worlds.RunDataExpired(run, time.Now()) {
 				run.ExpiredAt = nil
 			}
 			return run, nil
+		default:
+			retries = 0
 		}
-		timer := time.NewTimer(10 * time.Millisecond)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
