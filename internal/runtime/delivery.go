@@ -321,13 +321,13 @@ func (d *delivery) askStore(ctx context.Context, request storeRequest) error {
 	}
 	requests := make(chan storeRequest, 1)
 	d.transaction = requests
-	answer := func(answer protocol.StoreAnswer) {
+	send := func(answer protocol.StoreAnswer) {
 		d.inbox.put(protocol.Answer{Store: &protocol.AnswerStore{Answer: answer}})
 	}
 	d.working.Go(func() {
 		ended := false
 		commit, err := transact(ctx, d.store, request, func(records []protocol.RulesRecord) (storeRequest, error) {
-			answer(protocol.StoreAnswer{Records: &protocol.StoreAnswerRecords{Records: records}})
+			send(protocol.StoreAnswer{Records: &protocol.StoreAnswerRecords{Records: records}})
 			select {
 			case request := <-requests:
 				return request, nil
@@ -347,7 +347,7 @@ func (d *delivery) askStore(ctx context.Context, request storeRequest) error {
 		if result.Committed != nil {
 			d.observeCommit(ctx, commit)
 		}
-		answer(result)
+		send(result)
 	})
 	return nil
 }
