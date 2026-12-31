@@ -418,9 +418,8 @@ type accumulator struct {
 	// parse turns a provider tool call into a ToolCall.
 	parse  func(types.ToolCall) ToolCall
 	result modelCallResult
-	// open maps the IDs of open text and reasoning blocks to their index in
-	// the result's content.
-	open map[string]int
+	// open maps the IDs of open text and reasoning blocks to the blocks.
+	open map[string]*openBlock
 	// textID and reasoningID are the open blocks that chunks without an ID
 	// belong to.
 	textID, reasoningID string
@@ -434,8 +433,16 @@ type accumulator struct {
 	provider, modelID string
 }
 
+// openBlock is a text or reasoning block that deltas are added to.
+type openBlock struct {
+	// index is the block's index in the result's content.
+	index int
+	// text builds the block's text, so a delta does not copy the text before it.
+	text strings.Builder
+}
+
 func newAccumulator(parse func(types.ToolCall) ToolCall) *accumulator {
-	return &accumulator{parse: parse, open: map[string]int{}, performance: func(types.Usage) *StepPerformance { return nil }}
+	return &accumulator{parse: parse, open: map[string]*openBlock{}, performance: func(types.Usage) *StepPerformance { return nil }}
 }
 
 func (a *accumulator) add(chunk *provider.StreamChunk) []ModelCallStreamPart {
@@ -456,8 +463,8 @@ func (a *accumulator) add(chunk *provider.StreamChunk) []ModelCallStreamPart {
 	case provider.ChunkTypeText:
 		id := a.blockID(chunk.ID, &a.textID)
 		parts := a.start(PartText, id, nil)
-		a.result.Content[a.open[id]].Text += chunk.Text
-		mergeMetadata(&a.result.Content[a.open[id]], chunk.ProviderMetadata)
+		part := a.extend(id, chunk.Text)
+		mergeMetadata(part, chunk.ProviderMetadata)
 		return append(parts, ModelCallStreamPart{Type: "text-delta", ID: id, Text: chunk.Text, ProviderMetadata: chunk.ProviderMetadata})
 	case provider.ChunkTypeTextEnd:
 		return a.end(a.blockID(chunk.ID, &a.textID), &a.textID, chunk.ProviderMetadata)
@@ -470,8 +477,8 @@ func (a *accumulator) add(chunk *provider.StreamChunk) []ModelCallStreamPart {
 		if text == "" {
 			text = chunk.Text
 		}
-		a.result.Content[a.open[id]].Text += text
-		mergeMetadata(&a.result.Content[a.open[id]], chunk.ProviderMetadata)
+		part := a.extend(id, text)
+		mergeMetadata(part, chunk.ProviderMetadata)
 		return append(parts, ModelCallStreamPart{Type: "reasoning-delta", ID: id, Text: text, ProviderMetadata: chunk.ProviderMetadata})
 	case provider.ChunkTypeReasoningEnd:
 		return a.end(a.blockID(chunk.ID, &a.reasoningID), &a.reasoningID, chunk.ProviderMetadata)
@@ -648,14 +655,23 @@ func (a *accumulator) start(kind, id string, metadata json.RawMessage) []ModelCa
 	if _, open := a.open[id]; open {
 		return nil
 	}
-	a.open[id] = len(a.result.Content)
+	a.open[id] = &openBlock{index: len(a.result.Content)}
 	a.result.Content = append(a.result.Content, ContentPart{Type: kind, ProviderMetadata: metadata})
 	return []ModelCallStreamPart{{Type: kind + "-start", ID: id, ProviderMetadata: metadata}}
 }
 
+// extend adds delta to the text of the open block id and returns its part.
+func (a *accumulator) extend(id, delta string) *ContentPart {
+	block := a.open[id]
+	block.text.WriteString(delta)
+	part := &a.result.Content[block.index]
+	part.Text = block.text.String()
+	return part
+}
+
 // end closes the block id and returns its end part.
 func (a *accumulator) end(id string, current *string, metadata json.RawMessage) []ModelCallStreamPart {
-	index, open := a.open[id]
+	block, open := a.open[id]
 	if !open {
 		return nil
 	}
@@ -663,7 +679,7 @@ func (a *accumulator) end(id string, current *string, metadata json.RawMessage) 
 	if *current == id {
 		*current = ""
 	}
-	part := &a.result.Content[index]
+	part := &a.result.Content[block.index]
 	mergeMetadata(part, metadata)
 	return []ModelCallStreamPart{{Type: part.Type + "-end", ID: id, ProviderMetadata: metadata}}
 }
@@ -672,8 +688,8 @@ func (a *accumulator) end(id string, current *string, metadata json.RawMessage) 
 func (a *accumulator) close() []ModelCallStreamPart {
 	var parts []ModelCallStreamPart
 	for index, part := range a.result.Content {
-		for id, open := range a.open {
-			if open == index {
+		for id, block := range a.open {
+			if block.index == index {
 				current := &a.textID
 				if part.Type == PartReasoning {
 					current = &a.reasoningID
