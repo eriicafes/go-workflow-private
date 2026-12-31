@@ -379,19 +379,9 @@ func (w *World) indexPage(ctx context.Context, query indexQuery, pagination worl
 	names := map[string]string{"#pk": pk}
 	values := map[string]ddb.AttributeValue{":pk": avs(query.partition)}
 	condition := "#pk = :pk"
-	switch {
-	case query.from != "" && query.to != "":
-		condition += " AND #sk BETWEEN :from AND :to"
-		values[":from"], values[":to"] = avs(query.from), avs(query.to)
-	case query.from != "":
-		condition += " AND #sk >= :from"
-		values[":from"] = avs(query.from)
-	case query.to != "":
+	if query.to != "" {
 		condition += " AND #sk <= :to"
-		values[":to"] = avs(query.to)
-	}
-	if strings.Contains(condition, "#sk") {
-		names["#sk"] = sk
+		names["#sk"], values[":to"] = sk, avs(query.to)
 	}
 	input := &dynamodb.QueryInput{
 		TableName:                 awsv2.String(w.config.TableName),
@@ -740,8 +730,9 @@ type stepView struct {
 type indexQuery struct {
 	index     string
 	partition string
-	from, to  string
-	status    []worlds.Status
+	// to is the last sort key read. "" is no bound.
+	to     string
+	status []worlds.Status
 }
 
 // eventRef names one event of a run.

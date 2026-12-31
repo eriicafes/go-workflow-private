@@ -565,10 +565,6 @@ func checkID(kind, id string) error {
 	return fmt.Errorf("%w: unsafe %s %q: it must not be empty or contain a dot, a slash, a backslash, or a NUL byte", worlds.ErrEventInvalid, kind, shown)
 }
 
-func matchesRun(run worlds.Run, workflowName string, statuses []worlds.Status) bool {
-	return (workflowName == "" || run.WorkflowName == workflowName) && (len(statuses) == 0 || slices.Contains(statuses, run.Status))
-}
-
 // checkRequest refuses, before the native core decides it, an event the
 // World never appends.
 func checkRequest(runID worlds.RunID, event worlds.EventsCreateRequest) error {
