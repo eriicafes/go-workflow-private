@@ -3,11 +3,14 @@ package worlds
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -18,10 +21,14 @@ import (
 )
 
 // Payloads are encoded as the Workflow SDK encodes them, so SDK tooling reads
-// a Go run's data as its own: devalue text in the payload envelope, which the
-// native core writes and opens, optionally compressed and encrypted with the
-// run's keys. Values map onto devalue's types, and errors are
-// recorded with sdkerror.
+// a Go run's data as its own: devalue text in the payload envelope,
+// optionally compressed and encrypted with the run's keys. Values map onto
+// devalue's types, and errors are recorded with sdkerror.
+//
+// The native core compresses payloads, seals them to a public key, and
+// reports every payload that does not open. Encryption with the run's key is
+// done here with the Go standard library, whose AES uses the processor's
+// instructions, in the core's layout: "encr", then what RunKeys.aead writes.
 
 // ErrPayloadInvalid reports a payload that cannot be decoded.
 var ErrPayloadInvalid = devalue.ErrInvalid
@@ -117,6 +124,12 @@ func EncodePayload(value any, options PayloadOptions) ([]byte, error) {
 // EncodeDevaluePayload encodes devalue text, as devalue.Marshal returns it, as
 // a payload, for a value encoded before its run's keys are known.
 func EncodeDevaluePayload(data []byte, options PayloadOptions) ([]byte, error) {
+	keys := options.Keys
+	// Whether another run's runtime reads encrypted payloads is the core's to say.
+	encrypt := options.SealTo == nil && options.Reader == nil && keys != nil && keys.aead != nil
+	if encrypt {
+		options.Keys = nil
+	}
 	wrap := &protocol.PureCallWrap{Value: protocol.DevalueValue(data), Codec: CompressionCodec(), Protection: new(options.protection()), Entropy: entropy()}
 	if options.NoCompression {
 		wrap.Codec = protocol.CodecNone
@@ -130,7 +143,12 @@ func EncodeDevaluePayload(data []byte, options PayloadOptions) ([]byte, error) {
 		}
 		wrap.Reader = &protocol.PayloadReader{WorkflowCoreVersion: reader.WorkflowCoreVersion, NodeVersion: reader.NodeVersion}
 	}
-	return pureBytes(protocol.PureCall{Wrap: wrap})
+	payload, err := pureBytes(protocol.PureCall{Wrap: wrap})
+	if err != nil || !encrypt {
+		return payload, err
+	}
+	encrypted := make([]byte, 0, len(PayloadPrefixEncrypted)+len(payload)+keys.aead.Overhead())
+	return keys.aead.Seal(append(encrypted, PayloadPrefixEncrypted...), nil, payload, nil), nil
 }
 
 // DecodePayload decodes a payload into value, a pointer, opening it with
@@ -155,6 +173,27 @@ func DecodePayloadContext(ctx context.Context, data []byte, keys *RunKeys, value
 // OpenPayload returns the devalue text a payload holds, opening it with
 // keys when it is encrypted or sealed.
 func OpenPayload(data []byte, keys *RunKeys) ([]byte, error) {
+	switch PeekPayload(data) {
+	case PayloadPrefixDevalue:
+		return bytes.Clone(data[len(PayloadPrefixDevalue):]), nil
+	case PayloadPrefixEncrypted:
+		if keys == nil || keys.aead == nil {
+			break
+		}
+		opened, err := keys.aead.Open(nil, nil, data[len(PayloadPrefixEncrypted):], nil)
+		if err != nil {
+			break
+		}
+		switch PeekPayload(opened) {
+		case PayloadPrefixDevalue:
+			return opened[len(PayloadPrefixDevalue):], nil
+		case PayloadPrefixGzip, PayloadPrefixZstd:
+			// The core decompresses it, as it does a payload that was not encrypted.
+			data, keys = opened, nil
+		}
+	}
+	// The core opens the other payloads, and gives the error of one that does
+	// not open.
 	open := &protocol.PureCallOpen{Payload: data}
 	if keys != nil {
 		open.RunKey = keys.key
@@ -228,10 +267,10 @@ func DecodeErrorPayload(data []byte, keys *RunKeys) *Error {
 
 // Streams
 
-// EncodeStreamFrame returns value as one frame of an object stream, which
-// the native core writes: a big-endian u32 length, then value's payload,
-// encrypted with keys or sealed to sealTo when set. A Go stream writer's
-// chunk is a []byte, a Uint8Array. Stream frames are never compressed.
+// EncodeStreamFrame returns value as one frame of an object stream: a
+// big-endian u32 length, then value's payload, encrypted with keys or sealed
+// to sealTo when set. A Go stream writer's chunk is a []byte, a Uint8Array.
+// Stream frames are never compressed.
 func EncodeStreamFrame(value any, keys *RunKeys, sealTo []byte) ([]byte, error) {
 	text, err := devalue.Marshal(value)
 	if err != nil {
@@ -243,8 +282,25 @@ func EncodeStreamFrame(value any, keys *RunKeys, sealTo []byte) ([]byte, error) 
 // EncodeDevalueStreamFrame is EncodeStreamFrame with the value already
 // encoded as devalue text.
 func EncodeDevalueStreamFrame(text []byte, keys *RunKeys, sealTo []byte) ([]byte, error) {
-	return pureBytes(protocol.PureCall{WriteFrame: &protocol.PureCallWriteFrame{Value: protocol.DevalueValue(text), Protection: new(protection(keys, sealTo)), Entropy: entropy()}})
+	if sealTo != nil || keys != nil && keys.aead == nil || uint64(len(text)) > math.MaxUint32-maxFrameOverhead {
+		return pureBytes(protocol.PureCall{WriteFrame: &protocol.PureCallWriteFrame{Value: protocol.DevalueValue(text), Protection: new(protection(keys, sealTo)), Entropy: entropy()}})
+	}
+	frame := make([]byte, 4, maxFrameOverhead+len(text))
+	if keys != nil {
+		frame = append(frame, PayloadPrefixEncrypted...)
+	}
+	start := len(frame)
+	frame = append(append(frame, PayloadPrefixDevalue...), text...)
+	if keys != nil {
+		frame = keys.aead.Seal(frame[:start], nil, frame[start:], nil)
+	}
+	binary.BigEndian.PutUint32(frame, uint32(len(frame)-4))
+	return frame, nil
 }
+
+// maxFrameOverhead is the most bytes EncodeDevalueStreamFrame adds to text:
+// the length, two prefixes, and a nonce and tag.
+const maxFrameOverhead = 4 + 4 + 4 + 12 + 16
 
 // AppendByteFrame appends data to frames as one frame of a framed byte
 // stream: a big-endian u32 length, then data.
@@ -318,6 +374,9 @@ func StreamValueBytes(value any) ([]byte, error) {
 // itself and the X25519 public key the core derives from it.
 type RunKeys struct {
 	key []byte
+	// aead is AES-256-GCM with the key and no additional data. For each payload
+	// it writes a new random 12-byte nonce, the ciphertext and the 16-byte tag.
+	aead cipher.AEAD
 	// PublicKey is the run's X25519 public key, which writers outside the
 	// run seal payloads to.
 	PublicKey []byte
@@ -332,7 +391,15 @@ func NewRunKeys(runKey []byte) (*RunKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RunKeys{key: bytes.Clone(runKey), PublicKey: publicKey}, nil
+	block, err := aes.NewCipher(runKey)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	return &RunKeys{key: bytes.Clone(runKey), aead: aead, PublicKey: publicKey}, nil
 }
 
 // EncodePublicKey returns a run's public key as runs publish it: standard
