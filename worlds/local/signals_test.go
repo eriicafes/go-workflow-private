@@ -285,7 +285,7 @@ func TestCloseAndClearWakeWaiters(t *testing.T) {
 			_, err := world.RunsWaitForTerminalStatus(ctx, worlds.RunsWaitForTerminalStatusInput{RunID: runID, Timeout: time.Hour})
 			waited <- err
 		}()
-		for polling(world) != true {
+		for !polling(world) {
 			time.Sleep(time.Millisecond)
 		}
 		if err := end.run(); err != nil {
