@@ -1,6 +1,7 @@
 package awsworld
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -222,6 +223,36 @@ func TestQueueRepeatWaitsForTheFirstSend(t *testing.T) {
 	}
 }
 
+// TestQueueKeepsAMessageARepeatSent checks a first send that fails after a
+// repeat sent the message leaves it and its key in place.
+func TestQueueKeepsAMessageARepeatSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		dynamo, queue := newFakeDynamo(), &fakeSQS{}
+		input := testInput("wf", worlds.WorkflowInvokePayload{RunID: "wrun_a"}, worlds.QueueOptions{IdempotencyKey: "key"})
+		throttled := errors.New("throttled")
+		var firstErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, firstErr = testWorld(t, dynamo, &slowSQS{fakeSQS: queue, err: throttled, takes: 2 * sendGrace}, nil).Queue(ctx, input)
+		}()
+		synctest.Wait()
+		world := testWorld(t, dynamo, queue, nil)
+		repeat, err := world.Queue(ctx, input)
+		<-done
+		if err != nil || !errors.Is(firstErr, throttled) {
+			t.Fatalf("errors = %v and %v", firstErr, err)
+		}
+		if !dynamo.has(repeat.MessageID) || len(queue.sent()) != 1 {
+			t.Fatalf("message kept: %t, sends = %d, want it kept and sent once", dynamo.has(repeat.MessageID), len(queue.sent()))
+		}
+		if again, err := world.Queue(ctx, input); err != nil || again != repeat || len(queue.sent()) != 1 {
+			t.Fatalf("second repeat = %+v, %v after %d sends, want %+v and no other send", again, err, len(queue.sent()), repeat)
+		}
+	})
+}
+
 func TestQueueReleasesTheKeyWhenPublishingFails(t *testing.T) {
 	ctx := context.Background()
 	dynamo, queue := newFakeDynamo(), &fakeSQS{err: errors.New("sqs down")}
@@ -373,10 +404,12 @@ func (stoppedSender) CreateSchedule(ctx context.Context, _ *scheduler.CreateSche
 type slowSQS struct {
 	*fakeSQS
 	err error
+	// takes is how long a send takes, a second when it is zero.
+	takes time.Duration
 }
 
 func (q *slowSQS) SendMessage(ctx context.Context, input *sqs.SendMessageInput, options ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
-	time.Sleep(time.Second)
+	time.Sleep(cmp.Or(q.takes, time.Second))
 	if q.err != nil {
 		return nil, q.err
 	}

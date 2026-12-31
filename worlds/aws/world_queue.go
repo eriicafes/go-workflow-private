@@ -99,11 +99,7 @@ func (w *World) Queue(ctx context.Context, input worlds.QueueInput) (worlds.Queu
 		}
 	}
 	if err := w.publish(ctx, queue, id, input.Message, publishDelay, scheduleName(id)); err != nil {
-		cleanup := w.deleteQueueRecord(context.WithoutCancel(ctx), id)
-		if key != "" {
-			cleanup = errors.Join(cleanup, w.releaseKey(context.WithoutCancel(ctx), runID, key, id))
-		}
-		if cleanup != nil {
+		if cleanup := w.discardUnsent(context.WithoutCancel(ctx), runID, key, id); cleanup != nil {
 			return worlds.QueueResult{}, errors.Join(err, cleanup)
 		}
 		return worlds.QueueResult{}, err
@@ -196,12 +192,49 @@ func (w *World) ensureSent(ctx context.Context, id string) (lives bool, err erro
 		if record.notBefore != nil {
 			delay = time.Until(*record.notBefore)
 		}
+		if found, err := w.markResent(ctx, id); err != nil || !found {
+			return false, err
+		}
 		if err := w.resend(ctx, id, record, delay); err != nil {
 			return false, err
 		}
 		w.markSent(context.WithoutCancel(ctx), id)
 		return true, nil
 	}
+}
+
+// markResent records that a repeat is about to send message id, so the process
+// that queued it no longer discards it when its own send fails. found is false
+// when the message is gone.
+func (w *World) markResent(ctx context.Context, id string) (found bool, err error) {
+	_, err = w.dynamo.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 awsv2.String(w.config.TableName),
+		Key:                       queueKey(id),
+		UpdateExpression:          awsv2.String("SET resent = :true"),
+		ConditionExpression:       awsv2.String("attribute_exists(pk)"),
+		ExpressionAttributeValues: map[string]ddb.AttributeValue{":true": avbool(true)},
+	})
+	if conditional(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// discardUnsent removes message id, whose send failed, and its claim on the
+// idempotency key, unless a repeat sends it.
+func (w *World) discardUnsent(ctx context.Context, runID worlds.RunID, key, id string) error {
+	_, err := w.dynamo.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:           awsv2.String(w.config.TableName),
+		Key:                 queueKey(id),
+		ConditionExpression: awsv2.String("attribute_not_exists(resent)"),
+	})
+	if conditional(err) {
+		return nil
+	}
+	if key != "" {
+		err = errors.Join(err, w.releaseKey(ctx, runID, key, id))
+	}
+	return err
 }
 
 // markSent records that message id was sent. Without the mark, a repeat sends
