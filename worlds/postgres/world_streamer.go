@@ -163,9 +163,9 @@ func (w *World) StreamsList(ctx context.Context, input worlds.StreamsListInput) 
 // dropped. Every chunk is announced once the append commits.
 //
 // The append takes two round trips: one takes the locks and reads the head,
-// and one stores the rows, commits and announces them. Its statements read
-// each what committed before they began, so those that follow a lock see what
-// the lock waited for.
+// and one stores the rows, commits and announces them. Each statement sees
+// what committed before it began, so one that follows a lock sees what the
+// lock waited for.
 func (w *World) appendStream(ctx context.Context, input worlds.StreamsCreateWriteSessionInput, add func(streamHead) streamAppend) error {
 	return retryTx(ctx, func() error {
 		conn, err := w.pool.Acquire(ctx)
@@ -296,15 +296,14 @@ func (w *World) readChunks(ctx context.Context, name string, start, limit int) (
 		result := worlds.StreamChunksResponse{Data: []worlds.StreamChunk{}, RetryAfter: streamRetryAfter}
 		var tail streamTail
 		var before, last *string
-		_, err = collect(rows, func(row pgx.Row) (struct{}, error) {
-			var tailLast, beforeID, id *string
-			var data []byte
-			err := row.Scan(&tail.known, &tail.chunks, &tail.closed, &tailLast, &beforeID, &id, &data)
+		var tailLast, beforeID, id *string
+		var data []byte
+		_, err = pgx.ForEachRow(rows, []any{&tail.known, &tail.chunks, &tail.closed, &tailLast, &beforeID, &id, &data}, func() error {
 			if tailLast != nil {
 				tail.last, before = *tailLast, beforeID
 			}
 			switch {
-			case err != nil || id == nil:
+			case id == nil:
 				// A page of no chunks has one row, without any.
 			case len(result.Data) == limit:
 				result.HasMore = true
@@ -312,7 +311,7 @@ func (w *World) readChunks(ctx context.Context, name string, start, limit int) (
 				result.Data = append(result.Data, worlds.StreamChunk{Index: start + len(result.Data), Data: data})
 				last = id
 			}
-			return struct{}{}, err
+			return nil
 		})
 		if err != nil {
 			return worlds.StreamChunksResponse{}, false, err

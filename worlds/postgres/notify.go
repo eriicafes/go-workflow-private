@@ -29,9 +29,9 @@ var listenChannels = []string{graphile.Channel, channelRuns, channelStreams, cha
 
 // announce sends a committed transaction's notifications. They are best
 // effort: a waiter that misses one finds the change on its next poll, so a
-// failure is ignored. The write returns once a run's end or a stream chunk is
-// announced, and does not wait for the other channels. Notifications sent
-// together share one statement.
+// failure is ignored. The write returns once a run's end is announced,
+// and does not wait for the other channels. Notifications sent together share
+// one statement.
 func (w *World) announce(ctx context.Context, pending []notification) {
 	if len(pending) == 0 {
 		return
@@ -40,7 +40,7 @@ func (w *World) announce(ctx context.Context, pending []notification) {
 	await := false
 	for i, n := range pending {
 		channels[i], payloads[i] = n.channel, n.payload
-		await = await || n.channel == channelRuns || n.channel == channelStreams
+		await = await || n.channel == channelRuns
 	}
 	send := func(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

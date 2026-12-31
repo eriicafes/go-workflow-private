@@ -89,30 +89,25 @@ func (p *streamPlaces) keep(key string, start streamStart, tail streamTail, plac
 		p.walks = map[string]*streamWalk{}
 	}
 	if time.Since(p.pruned) >= streamPlacesAge {
-		p.pruned = time.Now()
-		for key, walk := range p.walks {
-			if time.Since(walk.began) >= streamPlacesAge {
-				p.remove(key, walk)
-			}
-		}
+		p.prune()
 		walk = p.walks[key]
 	}
-	switch {
-	case start.walk != walk:
-		// Another walk began since.
+	if walk != start.walk {
+		// Of two walks, the one that began last is kept.
 		if start.walk != nil || walk.began.After(start.began) {
 			return true
 		}
 		p.remove(key, walk)
-		fallthrough
-	case walk == nil:
+		walk = nil
+	}
+	if walk == nil {
 		if p.count >= maxStreamPlaces {
 			return true
 		}
 		walk = &streamWalk{began: start.began, tail: tail, before: map[int]string{}}
 		p.walks[key] = walk
 		p.count++
-	case tail.last > walk.tail.last:
+	} else if tail.last > walk.tail.last {
 		walk.tail = tail
 	}
 	for _, place := range places {
@@ -125,6 +120,16 @@ func (p *streamPlaces) keep(key string, start streamStart, tail streamTail, plac
 		walk.before[place.index] = *place.id
 	}
 	return true
+}
+
+// prune removes the walks too old to go on from.
+func (p *streamPlaces) prune() {
+	p.pruned = time.Now()
+	for key, walk := range p.walks {
+		if time.Since(walk.began) >= streamPlacesAge {
+			p.remove(key, walk)
+		}
+	}
 }
 
 func (p *streamPlaces) remove(key string, walk *streamWalk) {
