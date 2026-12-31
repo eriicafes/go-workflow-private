@@ -296,38 +296,6 @@ func TestPayloadStreamFrames(t *testing.T) {
 	}
 }
 
-// coreOpen opens a payload with the native core alone, with the error
-// OpenPayload gives it.
-func coreOpen(data []byte, keys *RunKeys) ([]byte, error) {
-	open := &protocol.PureCallOpen{Payload: data}
-	if keys != nil {
-		open.RunKey = keys.key
-	}
-	reply, err := nativecore.Pure(protocol.PureCall{Open: open})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrPayloadInvalid, err)
-	}
-	text, _ := reply.Value.Value.Devalue()
-	return text, nil
-}
-
-// checkOpen fails t unless OpenPayload and the native core answer data and
-// keys with the same text or the same error, and OpenPayload keeps no
-// reference to data.
-func checkOpen(t *testing.T, data []byte, keys *RunKeys) {
-	t.Helper()
-	want, wantErr := coreOpen(data, keys)
-	input := bytes.Clone(data)
-	got, err := OpenPayload(input, keys)
-	clear(input)
-	if fmt.Sprint(err) != fmt.Sprint(wantErr) || errors.Is(err, ErrPayloadInvalid) != errors.Is(wantErr, ErrPayloadInvalid) {
-		t.Fatalf("open %.80x: err = %v, the core's = %v", data, err, wantErr)
-	}
-	if !bytes.Equal(got, want) || (got == nil) != (want == nil) {
-		t.Fatalf("open %.80x = %.80q, the core's = %.80q", data, got, want)
-	}
-}
-
 // FuzzPayloadEncryption checks payloads and frames encrypted here against the
 // native core: it opens each to the same text, and answers the same for
 // each altered one. data is text to encrypt and, encrypted as it is, a
@@ -630,5 +598,37 @@ func TestWriteGoPayloadVectors(t *testing.T) {
 	data, _ := json.MarshalIndent(result, "", "\t")
 	if err := os.WriteFile(out, data, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// coreOpen opens a payload with the native core alone, with the error
+// OpenPayload gives it.
+func coreOpen(data []byte, keys *RunKeys) ([]byte, error) {
+	open := &protocol.PureCallOpen{Payload: data}
+	if keys != nil {
+		open.RunKey = keys.key
+	}
+	reply, err := nativecore.Pure(protocol.PureCall{Open: open})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrPayloadInvalid, err)
+	}
+	text, _ := reply.Value.Value.Devalue()
+	return text, nil
+}
+
+// checkOpen fails t unless OpenPayload and the native core answer data and
+// keys with the same text or the same error, and OpenPayload keeps no
+// reference to data.
+func checkOpen(t *testing.T, data []byte, keys *RunKeys) {
+	t.Helper()
+	want, wantErr := coreOpen(data, keys)
+	input := bytes.Clone(data)
+	got, err := OpenPayload(input, keys)
+	clear(input)
+	if fmt.Sprint(err) != fmt.Sprint(wantErr) || errors.Is(err, ErrPayloadInvalid) != errors.Is(wantErr, ErrPayloadInvalid) {
+		t.Fatalf("open %.80x: err = %v, the core's = %v", data, err, wantErr)
+	}
+	if !bytes.Equal(got, want) || (got == nil) != (want == nil) {
+		t.Fatalf("open %.80x = %.80q, the core's = %.80q", data, got, want)
 	}
 }

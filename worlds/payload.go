@@ -282,6 +282,8 @@ func EncodeStreamFrame(value any, keys *RunKeys, sealTo []byte) ([]byte, error) 
 // EncodeDevalueStreamFrame is EncodeStreamFrame with the value already
 // encoded as devalue text.
 func EncodeDevalueStreamFrame(text []byte, keys *RunKeys, sealTo []byte) ([]byte, error) {
+	// The core seals a frame, and refuses keys NewRunKeys did not make and text
+	// too long for a frame's length.
 	if sealTo != nil || keys != nil && keys.aead == nil || uint64(len(text)) > math.MaxUint32-maxFrameOverhead {
 		return pureBytes(protocol.PureCall{WriteFrame: &protocol.PureCallWriteFrame{Value: protocol.DevalueValue(text), Protection: new(protection(keys, sealTo)), Entropy: entropy()}})
 	}
