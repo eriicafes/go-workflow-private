@@ -65,6 +65,27 @@ type Streamer interface {
 	StreamsList(context.Context, StreamsListInput) ([]string, error)
 }
 
+// StreamGetter is implemented by a World that reads a stream faster over one
+// transport held for the read, such as one HTTP response, than with a
+// StreamsGetChunks call for each page. A run's stream readers use it instead
+// of StreamsGetChunks, so a World that embeds one and changes what
+// StreamsGetChunks returns changes StreamsGet too.
+type StreamGetter interface {
+	// StreamsGet reads a stream from StartIndex, until ctx is done.
+	StreamsGet(context.Context, StreamsGetInput) (StreamRead, error)
+}
+
+// StreamRead is one read of a stream. A caller may stop reading without
+// notice, so a World doesn't hold what a read uses for longer than a bounded
+// time after it was last read.
+type StreamRead interface {
+	// Next returns the next chunks, at least one, blocking until one is
+	// written. It returns io.EOF once the stream is closed and every chunk
+	// was returned, and is not called after that. After another error, it
+	// reads on from the chunk after the last one returned.
+	Next() ([]StreamChunk, error)
+}
+
 // StreamWriteSessionCreator is implemented by a World with a faster transport for a
 // writer that writes a stream many times, such as a WebSocket held for the
 // writer's lifetime, or whose session is a StreamWriteDeduper. It gives the
@@ -195,6 +216,15 @@ type (
 	StreamsCloseInput struct {
 		RunID RunID
 		Name  string
+	}
+	// StreamsGetInput holds the arguments to StreamsGet.
+	StreamsGetInput struct {
+		RunID RunID
+		Name  string
+		// StartIndex is the index of the chunk to start at, as in
+		// StreamsGetChunksInput. A negative one is resolved when the read
+		// starts.
+		StartIndex int
 	}
 	// StreamsGetChunksInput holds the arguments to StreamsGetChunks.
 	StreamsGetChunksInput struct {

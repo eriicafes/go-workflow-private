@@ -119,6 +119,14 @@ app that speaks World Remote can take this one's place.
 the server is unreachable or refuses the app. The World's capabilities, features
 and environment are the server's.
 
+## Stream reads
+
+A `StreamReader` holds one response, and so one connection, for its whole read.
+It reads on from the next chunk when the connection is lost, and fails after 10
+more attempts in a row, about 13 seconds. The connection is closed when the
+stream ends, the reader's context is done or the reader is garbage collected,
+and while the reader has not been read for five minutes.
+
 ## Authentication
 
 The server requires `WORKFLOW_REMOTE_TOKEN`'s token, or what the options of

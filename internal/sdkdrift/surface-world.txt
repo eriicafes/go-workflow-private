@@ -46,7 +46,7 @@ StreamWriteSession.write = worlds.StreamWriteSession.Write
 Streamer.streamFlushIntervalMs -- the SDK's write coalescing interval; a Go StreamWriter buffers until Flush or its own size bound.
 Streamer.streams.close = worlds.Streamer.StreamsClose
 Streamer.streams.createWriteSession = worlds.StreamWriteSessionCreator.StreamsCreateWriteSession
-Streamer.streams.get -- a ReadableStream over getChunks; Go reads a stream with StreamsGetChunks, which workflow.Run.Reader pages through.
+Streamer.streams.get = worlds.StreamGetter.StreamsGet
 Streamer.streams.getChunks = worlds.Streamer.StreamsGetChunks
 Streamer.streams.getInfo = worlds.Streamer.StreamsGetInfo
 Streamer.streams.list = worlds.Streamer.StreamsList

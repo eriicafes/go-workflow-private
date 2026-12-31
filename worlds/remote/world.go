@@ -66,6 +66,7 @@ var (
 	_ worlds.Locks                     = (*World)(nil)
 	_ worlds.RunReadBatches            = (*World)(nil)
 	_ worlds.RunCancelBatches          = (*World)(nil)
+	_ worlds.StreamGetter              = (*World)(nil)
 	_ worlds.StreamWriteSessionCreator = (*World)(nil)
 )
 

@@ -160,6 +160,10 @@ seconds or more while the push is up, and every 2 seconds or more without
 one, and takes an event only when it is the next one it expects.
 `worlds.FeedEvents` builds the push from a change notification.
 
+Holding a connection for a stream read is optional. A World that implements
+`worlds.StreamGetter` serves each stream reader with one read in place of a
+`StreamsGetChunks` call for each page.
+
 Supporting [retention](/docs/worlds#retention) is optional. A World that supports
 it takes `DataRetention` and `MetadataRetention` in its configuration: how long
 after a run finishes its data is deleted, keeping the run, and how long until

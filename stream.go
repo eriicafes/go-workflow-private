@@ -573,8 +573,10 @@ type streamReader struct {
 	// keys opens the run's stream frames, once resolved.
 	keys     *worlds.RunKeys
 	resolved bool
-	cursor   string
-	values   []streamValue
+	// read is the World's read of the stream, when it is a StreamGetter.
+	read   worlds.StreamRead
+	cursor string
+	values []streamValue
 	// partial is what a Read left of a chunk.
 	partial StreamChunk
 	closed  bool
@@ -789,12 +791,11 @@ func (r *streamReader) fill() (bool, error) {
 	if r.readStart.IsZero() {
 		r.readStart = time.Now()
 	}
-	result, err := r.world.StreamsGetChunks(r.ctx, worlds.StreamsGetChunksInput{RunID: r.runID, Name: r.name, Cursor: r.cursor, StartIndex: r.startIndex, Wait: worldWait})
+	chunks, err := r.nextChunks()
 	if err != nil {
 		return false, err
 	}
-	r.cursor, r.closed = result.Cursor, result.Done && !result.HasMore
-	for _, chunk := range result.Data {
+	for _, chunk := range chunks {
 		if len(chunk.Data) == 0 {
 			continue
 		}
@@ -809,6 +810,31 @@ func (r *streamReader) fill() (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// nextChunks returns the next chunks of the stream, or none when the wait for
+// one ended, and sets closed at the stream's end.
+func (r *streamReader) nextChunks() ([]worlds.StreamChunk, error) {
+	getter, ok := r.world.(worlds.StreamGetter)
+	if !ok {
+		page, err := r.world.StreamsGetChunks(r.ctx, worlds.StreamsGetChunksInput{RunID: r.runID, Name: r.name, Cursor: r.cursor, StartIndex: r.startIndex, Wait: worldWait})
+		if err == nil {
+			r.cursor, r.closed = page.Cursor, page.Done && !page.HasMore
+		}
+		return page.Data, err
+	}
+	if r.read == nil {
+		read, err := getter.StreamsGet(r.ctx, worlds.StreamsGetInput{RunID: r.runID, Name: r.name, StartIndex: r.startIndex})
+		if err != nil {
+			return nil, err
+		}
+		r.read = read
+	}
+	chunks, err := r.read.Next()
+	if err == io.EOF {
+		r.closed, r.read, err = true, nil, nil
+	}
+	return chunks, err
 }
 
 // decodeChunk buffers the values one stored chunk holds: the bytes of a raw
