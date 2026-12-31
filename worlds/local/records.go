@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -37,7 +38,10 @@ type querier interface {
 type store struct {
 	ctx context.Context
 	q   querier
-	tag string
+	// runs holds the runs a Store transaction read, as their documents hold
+	// them.
+	runs map[worlds.RunID]worlds.Run
+	tag  string
 	// now is the World's Config.Now.
 	now func() time.Time
 }
@@ -82,6 +86,28 @@ func (s *store) getRunAnyTag(runID worlds.RunID) (runRecord, error) {
 	return s.scanRun(runID, s.q.QueryRowContext(s.ctx, "SELECT "+runColumns+" FROM runs WHERE run_id = ?", string(runID)))
 }
 
+// getRunStatus returns the run's status without reading its document, or
+// ErrRunNotFound when the store's tag cannot see it.
+func (s *store) getRunStatus(runID worlds.RunID) (worlds.Status, error) {
+	condition, args := s.tagged("tag")
+	var status string
+	err := s.q.QueryRowContext(s.ctx, "SELECT status FROM runs WHERE run_id = ? AND "+condition, append([]any{string(runID)}, args...)...).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = &worlds.RunNotFoundError{RunID: runID}
+	}
+	return worlds.Status(status), err
+}
+
+// getRunCounters returns the run's event count and in-band count, whatever
+// its tag, without reading its document.
+func (s *store) getRunCounters(runID worlds.RunID) (eventCount, seqInBand int, err error) {
+	err = s.q.QueryRowContext(s.ctx, "SELECT seq, seq_in_band FROM runs WHERE run_id = ?", string(runID)).Scan(&eventCount, &seqInBand)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = &worlds.RunNotFoundError{RunID: runID}
+	}
+	return eventCount, seqInBand, err
+}
+
 // scanRun reads run runID from the runColumns of row.
 func (s *store) scanRun(runID worlds.RunID, row interface{ Scan(...any) error }) (runRecord, error) {
 	var record runRecord
@@ -98,8 +124,13 @@ func (s *store) scanRun(runID worlds.RunID, row interface{ Scan(...any) error })
 }
 
 // putRun inserts or updates the run. An update keeps the run's tag, and its
-// event count when its log is longer.
+// event count when its log is longer. A run equal to the one the transaction
+// read, as after a step's event, has only its counters written.
 func (s *store) putRun(record runRecord) error {
+	if stored, ok := s.runs[record.RunID]; ok && reflect.DeepEqual(stored, record.Run) {
+		return s.exec("UPDATE runs SET seq = max(seq, ?), seq_in_band = ? WHERE run_id = ?", record.EventCount, record.SeqInBand, string(record.RunID))
+	}
+	delete(s.runs, record.RunID)
 	doc, err := encodeRun(record.Run)
 	if err != nil {
 		return fmt.Errorf("workflow/local: encode run: %w", err)
