@@ -3,17 +3,25 @@ package worlds
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/eriicafes/go-workflow/internal/nativecore"
+	"github.com/eriicafes/workflow-sdk-native/go/protocol"
 )
 
 // sdkVectors are payloads the Workflow SDK encoded, written by
@@ -288,6 +296,234 @@ func TestPayloadStreamFrames(t *testing.T) {
 	}
 }
 
+// FuzzPayloadEncryption checks payloads and frames encrypted here against the
+// native core: it opens each to the same text, and answers the same for
+// each altered one. data is text to encrypt and, encrypted as it is, a
+// payload whose inner layer may be anything.
+func FuzzPayloadEncryption(f *testing.F) {
+	keys, err := NewRunKeys(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		f.Fatal(err)
+	}
+	other, err := NewRunKeys(bytes.Repeat([]byte{8}, 32))
+	if err != nil {
+		f.Fatal(err)
+	}
+	inner := func(options PayloadOptions, text string) []byte {
+		payload, err := EncodeDevaluePayload([]byte(text), options)
+		if err != nil {
+			f.Fatal(err)
+		}
+		return payload
+	}
+	long := `["` + strings.Repeat("workflow ", 400) + `"]`
+	zstd := inner(PayloadOptions{}, long)
+	for _, data := range [][]byte{
+		nil, []byte("de"), []byte("devl"), []byte(`["a"]`), []byte(`devl["a"]`), []byte("DEVL[1]"), []byte("abcd[1]"),
+		[]byte("encr"), append([]byte("encr"), make([]byte, 27)...), append([]byte("encr"), make([]byte, 28)...),
+		[]byte("encp"), append([]byte("encp"), make([]byte, 59)...), append([]byte("encp"), make([]byte, 60)...),
+		[]byte(long), zstd, zstd[:len(zstd)-3], append([]byte("zstd"), zstd...), []byte("gzip"),
+		inner(PayloadOptions{Keys: keys}, long), inner(PayloadOptions{SealTo: keys.PublicKey}, long),
+	} {
+		f.Add(data, uint(0), byte(1))
+		f.Add(data, uint(17), byte(0x80))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, at uint, flip byte) {
+		for _, k := range []*RunKeys{nil, keys, other} {
+			checkOpen(t, data, k)
+		}
+		wrapped := keys.aead.Seal([]byte("encr"), nil, data, nil)
+		payload, err := EncodeDevaluePayload(data, PayloadOptions{Keys: keys})
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := EncodeDevalueStreamFrame(data, keys, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := binary.BigEndian.Uint32(frame); int(size) != len(frame)-4 || PeekPayload(frame[4:]) != PayloadPrefixEncrypted {
+			t.Fatalf("frame = %.80x", frame)
+		}
+		for _, encrypted := range [][]byte{payload, frame[4:]} {
+			if text, err := coreOpen(encrypted, keys); err != nil || !bytes.Equal(text, data) {
+				t.Fatalf("the core opens %.80q as %.80q err=%v", data, text, err)
+			}
+		}
+		for _, encrypted := range [][]byte{wrapped, payload, frame[4:]} {
+			for _, k := range []*RunKeys{nil, keys, other} {
+				checkOpen(t, encrypted, k)
+			}
+			checkOpen(t, encrypted[:at%uint(len(encrypted))], keys)
+			altered := bytes.Clone(encrypted)
+			altered[at%uint(len(altered))] ^= flip
+			checkOpen(t, altered, keys)
+		}
+
+		plain, err := EncodeDevalueStreamFrame(data, nil, nil)
+		core, coreErr := pureBytes(protocol.PureCall{WriteFrame: &protocol.PureCallWriteFrame{Value: protocol.DevalueValue(data), Protection: new(protection(nil, nil)), Entropy: entropy()}})
+		if err != nil || coreErr != nil || !bytes.Equal(plain, core) {
+			t.Fatalf("plain frame = %.80x err=%v, the core's = %.80x err=%v", plain, err, core, coreErr)
+		}
+	})
+}
+
+// TestEncryptedPayloadIsCompressedAsTheCoreCompresses checks the layer
+// inside the encryption against the core's own, for each codec, spec version and size.
+func TestEncryptedPayloadIsCompressedAsTheCoreCompresses(t *testing.T) {
+	keys, err := NewRunKeys(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, codec := range []string{"zstd", "gzip"} {
+		t.Setenv("WORKFLOW_COMPRESSION_CODEC", codec)
+		for _, size := range []int{1, 1000, 1100, 200_000} {
+			text := []byte(`["` + strings.Repeat("a", size) + `"]`)
+			for _, options := range []PayloadOptions{{}, {NoCompression: true}, {SpecVersion: 4}, {SpecVersion: 5}} {
+				want, err := EncodeDevaluePayload(text, options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				options.Keys = keys
+				payload, err := EncodeDevaluePayload(text, options)
+				if err != nil || PeekPayload(payload) != PayloadPrefixEncrypted {
+					t.Fatalf("payload = %.40x err=%v", payload, err)
+				}
+				if got, err := keys.aead.Open(nil, nil, payload[4:], nil); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("%s %d bytes %+v: inner = %.40x err=%v, want %.40x", codec, size, options, got, err, want)
+				}
+				checkOpen(t, payload, keys)
+			}
+		}
+	}
+}
+
+// TestPayloadEncryptionNoncesAreNew encrypts the same text from many
+// goroutines and checks that no nonce repeats.
+func TestPayloadEncryptionNoncesAreNew(t *testing.T) {
+	keys, err := NewRunKeys(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen sync.Map
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			for i := range 2000 {
+				frame, err := EncodeDevalueStreamFrame([]byte(`["a"]`), keys, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				payload := frame[4:]
+				if i%100 == 0 {
+					if payload, err = EncodeDevaluePayload([]byte(`["a"]`), PayloadOptions{Keys: keys}); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if _, loaded := seen.LoadOrStore([12]byte(payload[4:16]), true); loaded {
+					t.Errorf("nonce %x repeats", payload[4:16])
+				}
+				if text, err := OpenPayload(payload, keys); err != nil || string(text) != `["a"]` {
+					t.Errorf("open = %q err=%v", text, err)
+				}
+			}
+		})
+	}
+	group.Wait()
+}
+
+// TestPayloadsWithoutUsableKeysAreRefused checks that a RunKeys NewRunKeys
+// did not make never leaves a payload unencrypted.
+func TestPayloadsWithoutUsableKeysAreRefused(t *testing.T) {
+	const want = "the run key is 0 bytes, not 32"
+	if frame, err := EncodeDevalueStreamFrame([]byte("[1]"), &RunKeys{}, nil); err == nil || err.Error() != want {
+		t.Fatalf("frame = %x err=%v", frame, err)
+	}
+	if payload, err := EncodeDevaluePayload([]byte("[1]"), PayloadOptions{Keys: &RunKeys{}}); err == nil || err.Error() != want {
+		t.Fatalf("payload = %x err=%v", payload, err)
+	}
+	checkOpen(t, append([]byte("encr"), make([]byte, 40)...), &RunKeys{})
+}
+
+// TestPayloadsMatchTheNativeCoresVectors opens the payload vectors of the
+// workflow-sdk-native checkout beside this module, and opens with the native
+// core what is written for those that wrap one.
+func TestPayloadsMatchTheNativeCoresVectors(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "..", "workflow-sdk-native", "spec", "vectors", "payload", "*.json"))
+	if err != nil || len(files) == 0 {
+		t.Skip("no workflow-sdk-native checkout beside this module")
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var vector struct {
+			Kind, RunKey, Payload, Text, TextHex, PublicKey, Compression, Encryption, Outer, Error string
+		}
+		if err := json.Unmarshal(data, &vector); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			var keys *RunKeys
+			if vector.RunKey != "" {
+				key, err := hex.DecodeString(vector.RunKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if keys, err = NewRunKeys(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			text := []byte(vector.Text)
+			if vector.TextHex != "" {
+				if text, err = hex.DecodeString(vector.TextHex); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch vector.Kind {
+			case "open":
+				payload, err := hex.DecodeString(vector.Payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkOpen(t, payload, keys)
+				got, err := OpenPayload(payload, keys)
+				if vector.Error != "" {
+					if !errors.Is(err, ErrPayloadInvalid) {
+						t.Fatalf("open = %.40q err=%v, want %s", got, err, vector.Error)
+					}
+				} else if err != nil || !bytes.Equal(got, text) {
+					t.Fatalf("open = %.40q err=%v, want %.40q", got, err, text)
+				}
+			case "wrap":
+				t.Setenv("WORKFLOW_COMPRESSION_CODEC", vector.Compression)
+				options := PayloadOptions{NoCompression: vector.Compression == "none"}
+				switch vector.Encryption {
+				case "run":
+					options.Keys = keys
+				case "sealed":
+					options.SealTo = keys.PublicKey
+				}
+				payload, err := EncodeDevaluePayload(text, options)
+				if err != nil || string(PeekPayload(payload)) != vector.Outer {
+					t.Fatalf("outer = %q err=%v, want %q", PeekPayload(payload), err, vector.Outer)
+				}
+				if got, err := coreOpen(payload, keys); err != nil || !bytes.Equal(got, text) {
+					t.Fatalf("the core opens it as %.40q err=%v", got, err)
+				}
+			case "runKeys":
+				if hex.EncodeToString(keys.PublicKey) != vector.PublicKey {
+					t.Fatalf("public key = %x, want %s", keys.PublicKey, vector.PublicKey)
+				}
+			default:
+				t.Fatalf("unknown kind %q", vector.Kind)
+			}
+		})
+	}
+}
+
 // TestWriteGoPayloadVectors writes payloads Go encoded for
 // testdata/payload/verify.mjs to decode with the Workflow SDK, when
 // WORKFLOW_PAYLOAD_VECTORS_OUT names the file to write.
@@ -362,5 +598,37 @@ func TestWriteGoPayloadVectors(t *testing.T) {
 	data, _ := json.MarshalIndent(result, "", "\t")
 	if err := os.WriteFile(out, data, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// coreOpen opens a payload with the native core alone, with the error
+// OpenPayload gives it.
+func coreOpen(data []byte, keys *RunKeys) ([]byte, error) {
+	open := &protocol.PureCallOpen{Payload: data}
+	if keys != nil {
+		open.RunKey = keys.key
+	}
+	reply, err := nativecore.Pure(protocol.PureCall{Open: open})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrPayloadInvalid, err)
+	}
+	text, _ := reply.Value.Value.Devalue()
+	return text, nil
+}
+
+// checkOpen fails t unless OpenPayload and the native core answer data and
+// keys with the same text or the same error, and OpenPayload keeps no
+// reference to data.
+func checkOpen(t *testing.T, data []byte, keys *RunKeys) {
+	t.Helper()
+	want, wantErr := coreOpen(data, keys)
+	input := bytes.Clone(data)
+	got, err := OpenPayload(input, keys)
+	clear(input)
+	if fmt.Sprint(err) != fmt.Sprint(wantErr) || errors.Is(err, ErrPayloadInvalid) != errors.Is(wantErr, ErrPayloadInvalid) {
+		t.Fatalf("open %.80x: err = %v, the core's = %v", data, err, wantErr)
+	}
+	if !bytes.Equal(got, want) || (got == nil) != (want == nil) {
+		t.Fatalf("open %.80x = %.80q, the core's = %.80q", data, got, want)
 	}
 }
