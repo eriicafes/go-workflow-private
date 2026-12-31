@@ -62,7 +62,7 @@ mux.Handle(worldkit.BasePath, localworld.Handler(world, workflow.Registered()))
 | `QueueConcurrency` | `WORKFLOW_LOCAL_QUEUE_CONCURRENCY`, or 1000 | How many deliveries execute at once. |
 | `HookRetentionLimit` | `WORKFLOW_LOCAL_HOOK_RETENTION_LIMIT_DAYS`, or 30 days | The longest token retention a hook may ask for. A longer one is refused with `ErrEventInvalid`, or `ErrStartHookRejected` for a start hook. |
 | `RecoverActiveRuns` | `WORKFLOW_LOCAL_RECOVER_ACTIVE_RUNS`, or true | Whether opening the World queues its active runs again. See [Restart recovery](#restart-recovery). |
-| `Analytics` | `WORKFLOW_LOCAL_ANALYTICS`, or true | Whether the World serves its analytics namespace. When off, `Analytics()` returns nil. |
+| `Analytics` | `WORKFLOW_LOCAL_ANALYTICS`, or true | Whether the World serves its analytics namespace. When off, `Analytics()` returns nil. Its `RunsList` is newest first and pages with the same cursors as the World's `RunsList`. Its lists return 40 values by default and at most 100, and a time window selects the runs active in it. |
 | `DeploymentAffinity` | false | Declares that the executor delivers each delivery to its deployment, as a `remoteworld.Executor` with a `FlowURLFunc` does. See [Deployments](/docs/tooling/world-remote#deployments). |
 | `Now` | `time.Now` | The time the World decides calls by, such as the time it records an event at or a lock's lease expires by. Deliveries and waiting reads keep to `time.Now`. |
 
@@ -285,5 +285,5 @@ interface or runtime does:
   latest `step_started`, which only a runtime below spec 9 writes.
 - **No legacy data.** There is one schema version, so the World writes no
   `version.txt` and prints no legacy notice.
-- **Batches and analytics.** The World appends batches (`EventsCreateBatch`)
-  and serves analytics, which world-local does not.
+- **Batches.** The World appends batches (`EventsCreateBatch`), which
+  world-local does not.

@@ -39,7 +39,11 @@ func (a analytics) RunsList(ctx context.Context, input worlds.AnalyticsRunsListI
 		return worlds.PaginatedResponse[worlds.AnalyticsRun]{}, err
 	}
 	match := func(item map[string]ddb.AttributeValue) bool {
-		attributes := runFromItem(item).Attributes
+		run := runFromItem(item).Run
+		if !activeSince(run, input.StartTime) {
+			return false
+		}
+		attributes := run.Attributes
 		for key, value := range input.Attributes {
 			if current, ok := attributes[key]; !ok || current != value {
 				return false
@@ -48,7 +52,7 @@ func (a analytics) RunsList(ctx context.Context, input worlds.AnalyticsRunsListI
 		return true
 	}
 	pagination := worlds.PaginationOptions{Cursor: input.Pagination.Cursor, Limit: input.Pagination.Limit}
-	items, cursor, more, err := a.world.indexPage(ctx, timeBounded(runsIndex(input.WorkflowName, input.Status), input.StartTime, input.EndTime), pagination, match)
+	items, cursor, more, err := a.world.indexPage(ctx, createdBy(runsIndex(input.WorkflowName, input.Status), input.EndTime), pagination, match)
 	if err != nil {
 		return worlds.PaginatedResponse[worlds.AnalyticsRun]{}, err
 	}
@@ -63,7 +67,10 @@ func (a analytics) AttributesList(ctx context.Context, input worlds.AnalyticsAtt
 	if err := ctx.Err(); err != nil {
 		return worlds.PaginatedResponse[worlds.AnalyticsAttribute]{}, err
 	}
-	items, _, _, err := a.world.indexPage(ctx, timeBounded(runsIndex(input.WorkflowName, nil), input.StartTime, input.EndTime), worlds.PaginationOptions{}, nil)
+	match := func(item map[string]ddb.AttributeValue) bool {
+		return activeSince(runFromItem(item).Run, input.StartTime)
+	}
+	items, _, _, err := a.world.indexPage(ctx, createdBy(runsIndex(input.WorkflowName, nil), input.EndTime), worlds.PaginationOptions{}, match)
 	if err != nil {
 		return worlds.PaginatedResponse[worlds.AnalyticsAttribute]{}, err
 	}
@@ -93,12 +100,15 @@ func (a analytics) AttributesList(ctx context.Context, input worlds.AnalyticsAtt
 	return sortedPage(values, func(value worlds.AnalyticsAttribute) string { return value.Key }, worlds.PaginationOptions{Cursor: input.Pagination.Cursor, Limit: input.Pagination.Limit})
 }
 
-// timeBounded limits an index query to creation times in [start, end]. The
-// index sort key is "<time>#<id>", and '$' sorts after '#'.
-func timeBounded(query indexQuery, start, end *time.Time) indexQuery {
-	if start != nil {
-		query.from = stamp(*start)
-	}
+// activeSince reports whether run had not finished before start, when it is
+// set. With createdBy, it keeps the runs active in a window.
+func activeSince(run worlds.Run, start *time.Time) bool {
+	return start == nil || run.CompletedAt == nil || !run.CompletedAt.Before(*start)
+}
+
+// createdBy limits an index query to creation times up to end, when it is
+// set. The index sort key is "<time>#<id>", and '$' sorts after '#'.
+func createdBy(query indexQuery, end *time.Time) indexQuery {
 	if end != nil {
 		query.to = stamp(*end) + "$"
 	}
